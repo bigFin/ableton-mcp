@@ -1588,10 +1588,12 @@ class EndToEndTests(unittest.TestCase):
             "edit_scene", "edit_clip", "arrange_clip", "arrange_scene", "build_scene", "cue_points",
             "read_arrangement", "clear_arrangement", "edit_song",
             "create_track", "rename_track", "read_meters", "meter_window", "open_set", "create_set",
+            "find_tracks", "track_chain_summary", "snapshot_mixer", "color_scenes",
             "setup_live", "open_live", "close_live", "inspect_settings", "configure_options_txt", "audition_scene",
-            "capture_audio", "compare_audio", "reload", "app_status", "list_dialogs", "save_set",
+            "capture_audio", "compare_audio", "analyze_audio", "mix_assert", "analyze_groove", "decompose_audio",
+            "detect_masking", "reload", "app_status", "list_dialogs", "save_set",
         })
-        self.assertEqual(len(tools), 43)
+        self.assertEqual(len(tools), 52)
         self.assertTrue(next(t for t in tools if t["name"] == "doctor")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "app_status")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "list_dialogs")["annotations"]["readOnlyHint"])
@@ -1602,8 +1604,9 @@ class EndToEndTests(unittest.TestCase):
                          {t["name"] for t in tools} - {"batch", "undo_redo", "doctor", "setup_live", "open_live", "close_live",
                                                        "inspect_settings", "configure_options_txt", "audition_scene",
                                                        "open_set", "create_set", "capture_audio",
-                                                       "compare_audio", "meter_window", "reload", "app_status",
-                                                       "list_dialogs", "save_set"} | {"ping"})
+                                                       "compare_audio", "analyze_audio", "mix_assert", "analyze_groove",
+                                                       "decompose_audio", "detect_masking", "meter_window", "reload",
+                                                       "app_status", "list_dialogs", "save_set"} | {"ping"})
         edit = self.call("edit_device", track_index=0, device_path=[0, 0, 0],
                          changes=[{"parameter": "Color", "display_value": "0.52"}])
         self.assertEqual((edit["parameters"][0]["text"], edit["parameters"][0]["verified"]), ("0.52", True))
@@ -1722,7 +1725,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(response["id"])
         self.assertEqual(response["error"]["code"], -32700)
         self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 43)
+        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 52)
         self.assertIn("Choose either", self.call("capture_audio", tick=False, expect_error=True, seconds=1, bars=1))
         self.assertIn("Unsupported capture_audio argument", self.call("capture_audio", tick=False,
                                                                       expect_error=True, cache_dir=self.directory))

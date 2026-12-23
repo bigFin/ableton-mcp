@@ -15,6 +15,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lib.audio import audition_scene, capture_audio, compare_audio  # noqa: E402
+from lib.groove_and_decompose import analyze_groove, decompose_audio  # noqa: E402
+from lib.masking import detect_masking  # noqa: E402
+from lib.mix_analysis import analyze_audio, mix_assert  # noqa: E402
 from lib.setup import (  # noqa: E402
     close_live,
     configure_options_txt,
@@ -176,6 +179,14 @@ TOOLS = [
     tool("telemetry", "Read Live/Python versions, process usage, Set generation, and timestamped audio settings from Log.txt.", {}),
     tool("read_meters", "Read one instantaneous snapshot of per-track, return, and master output meters from Live.",
          {"track_indices": arr(INDEX, 128), "include_returns": BOOL, "include_master": BOOL}),
+    tool("find_tracks", "Fast filtered lookup of regular tracks by name substring, kind, or mute/solo/arm state without dumping clip slots.",
+         {"query": TEXT, "kind": enum("midi", "audio", "group"), "muted": BOOL, "soloed": BOOL, "armed": BOOL}),
+    tool("track_chain_summary", "Read a compact device-chain overview (device names, enabled state, and key parameters) for one track in a single call.",
+         TRACK, "track_index"),
+    tool("snapshot_mixer", "Save, restore, list, or delete named snapshots of per-track mute/solo/arm state for safe A/B auditioning.",
+         {"action": enum("save", "restore", "list", "delete"), "name": TEXT}, "action"),
+    tool("color_scenes", "Batch-set color_index across multiple scenes in a single Live undo step.",
+         {"scene_indices": arr(INDEX, 256, 1), "color_index": INDEX}, "scene_indices", "color_index"),
 ]
 TOOLS.append(tool("batch", "Run ordered calls in one Live tick and one undo step. Errors are per-operation; the batch is not rolled back.",
                   {"ops": arr(obj({"method": enum(*(t["name"] for t in TOOLS), "ping"),
@@ -191,6 +202,22 @@ TOOLS.append({"name": "meter_window", "description": "Sample per-track output me
               "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "compare_audio", "description": "Compare a captured WAV against a WAV/MP3/FLAC reference: loudness-matched spectral deltas, crest/correlation deltas, and, with bpm, the original groove correlation and an offset-aware 4/4 Mid/Side phrase summary. Optionally save a stacked phrase map; the map has no beat grid without bpm.",
               "inputSchema": obj(COMPARE_ARGS, "target_path", "reference_path"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "analyze_audio", "description": "Structured DAW-agnostic mastering and mix-check report on a WAV/MP3/FLAC: LUFS, LRA, true peak, crest, transient spikiness, <140 Hz sub correlation, mono drop, 6-band/mud/harshness tilt, and per-bar negative-space map.",
+              "inputSchema": obj({"path": TEXT, "bpm": POSITIVE, "offset_s": NONNEGATIVE}, "path"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "mix_assert", "description": "Run declarative audio unit tests on a WAV/MP3/FLAC against a target profile (club_master, warm_teaser, riddim_space, heavy_rave) with optional threshold overrides and concrete fix hints.",
+              "inputSchema": obj({"path": TEXT, "profile": enum("club_master", "warm_teaser", "riddim_space", "heavy_rave"),
+                                  "bpm": POSITIVE, "offset_s": NONNEGATIVE,
+                                  "overrides": {"type": "object"}}, "path"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "analyze_groove", "description": "Measure 16th-note swing ratio (%), laid-back/rushed pocket offset (ms), 16-step onset density, offbeat kick ratio, and monotony score from an audio file.",
+              "inputSchema": obj({"path": TEXT, "bpm": POSITIVE, "offset_s": NONNEGATIVE}, "path", "bpm"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "decompose_audio", "description": "Fast local 4-band crossover (sub/low_mid/mid/air), Mid/Side, and transient-vs-sustain decomposition of an audio file, optionally writing stereo band and Mid/Side WAV stems.",
+              "inputSchema": obj({"path": TEXT, "output_dir": TEXT, "write_stems": BOOL}, "path")})
+TOOLS.append({"name": "detect_masking", "description": "Compute a pairwise 6-band frequency masking conflict matrix (0-100), worst colliding bands, fix hints, and kick-to-bass sidechain ducking depth (dB) across 2-8 audio stems.",
+              "inputSchema": obj({"paths": arr(TEXT, 8, 2), "labels": arr(TEXT, 8, 2), "bpm": POSITIVE}, "paths"),
               "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "reload", "description": "Developer-only: hot-reload Ableton_MCP's operations.py in-place inside Live and return a fresh set_generation. Reread the Set after reloading.",
               "inputSchema": obj({})})
@@ -487,6 +514,26 @@ def rpc(request):
                 if arguments.keys() - COMPARE_ARGS.keys() or not {"target_path", "reference_path"} <= arguments.keys():
                     raise ValueError("compare_audio requires target_path and reference_path; optional: bpm, phrase_map, and offsets")
                 payload = compare_audio(**arguments)
+            elif name == "analyze_audio":
+                if arguments.keys() - {"path", "bpm", "offset_s"} or "path" not in arguments:
+                    raise ValueError("analyze_audio requires path and optional bpm, offset_s")
+                payload = analyze_audio(**arguments)
+            elif name == "mix_assert":
+                if arguments.keys() - {"path", "profile", "bpm", "offset_s", "overrides"} or "path" not in arguments:
+                    raise ValueError("mix_assert requires path and optional profile, bpm, offset_s, overrides")
+                payload = mix_assert(**arguments)
+            elif name == "analyze_groove":
+                if arguments.keys() - {"path", "bpm", "offset_s"} or not {"path", "bpm"} <= arguments.keys():
+                    raise ValueError("analyze_groove requires path and bpm, plus optional offset_s")
+                payload = analyze_groove(**arguments)
+            elif name == "decompose_audio":
+                if arguments.keys() - {"path", "output_dir", "write_stems"} or "path" not in arguments:
+                    raise ValueError("decompose_audio requires path and optional output_dir, write_stems")
+                payload = decompose_audio(**arguments)
+            elif name == "detect_masking":
+                if arguments.keys() - {"paths", "labels", "bpm"} or "paths" not in arguments:
+                    raise ValueError("detect_masking requires paths and optional labels, bpm")
+                payload = detect_masking(**arguments)
             elif name == "meter_window":
                 if arguments.keys() - {"seconds", "track_indices", "include_returns", "include_master", "set_generation"}:
                     raise ValueError("Unsupported meter_window argument")

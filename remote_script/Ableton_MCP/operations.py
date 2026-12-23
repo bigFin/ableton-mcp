@@ -16,6 +16,7 @@ OPERATIONS = (
     "edit_scene", "build_scene", "edit_clip", "arrange_clip", "arrange_scene", "read_arrangement", "clear_arrangement",
     "cue_points",
     "edit_song", "create_track", "rename_track", "read_meters",
+    "find_tracks", "track_chain_summary", "snapshot_mixer", "color_scenes",
 )
 BROWSER_SCOPES = (
     "user_library", "packs", "sounds", "drums", "instruments", "audio_effects", "midi_effects", "plugins",
@@ -24,6 +25,10 @@ NOTE_FIELDS = ("pitch", "start_time", "duration", "velocity", "mute", "probabili
                "velocity_deviation", "release_velocity")
 ENVELOPE_STEP_LIMIT = 1024
 ENVELOPE_RAMP_FIELDS = {"start_time", "end_time", "start_value", "end_value"}
+KEY_PARAMETER = re.compile(
+    r"\b(?:gain|bass mono|bass freq|width|freq(?:uency)?|resonance|dry wet|threshold|ratio|mix|output|"
+    r"decay|feedback|amount|drive|bits|downsample)\b"
+)
 
 
 def integer(value, label, lo=0, hi=None):
@@ -229,6 +234,7 @@ class Operations:
         self.song = None
         self.generation = None
         self._undo_song = None
+        self._mixer_snapshots = {}
         self.app = live.Application.get_application()
         self.live_version = ".".join(str(getattr(self.app, f"get_{part}_version")())
                                      for part in ("major", "minor", "bugfix"))
@@ -248,6 +254,7 @@ class Operations:
         if self.song is None or self.song != song:
             self.song = song
             self.generation = uuid4().hex
+            self._mixer_snapshots.clear()
 
     def dispatch(self, method, args):
         if not isinstance(args, dict):
@@ -328,6 +335,52 @@ class Operations:
         if track_type == "master" and integer(track_index, "track_index", 0, 0) == 0:
             return self.song.master_track
         raise ValueError("track_type must be track, return, or master")
+
+    @staticmethod
+    def mixer_switches(track):
+        return {**fields(track, "mute", "solo"), "arm": track.arm if track.can_be_armed else None}
+
+    def find_tracks(self, query=None, kind=None, muted=None, soloed=None, armed=None):
+        """Find regular tracks without traversing their clips or rack chains."""
+        if query is not None and not isinstance(query, str):
+            raise ValueError("query must be a string")
+        query = query.casefold() if query is not None else ""
+        if kind not in (None, "midi", "audio", "group"):
+            raise ValueError("kind must be midi, audio or group")
+        filters = {key: boolean(value, label) for key, label, value in
+                   (("mute", "muted", muted), ("solo", "soloed", soloed), ("arm", "armed", armed))
+                   if value is not None}
+        tracks = self.song.tracks
+        matches = []
+        for index, track in enumerate(tracks):
+            name = track.name
+            if query not in name.casefold():
+                continue
+            track_kind = "group" if track.is_foldable else "midi" if track.has_midi_input else "audio"
+            if kind is not None and kind != track_kind:
+                continue
+            switches = self.mixer_switches(track)
+            # Non-armable tracks are unarmed, but report null for their unsupported switch.
+            if any(bool(switches[key]) != value for key, value in filters.items()):
+                continue
+            device_names = [device.name for device in track.devices]
+            matches.append({"index": index, "name": name, "kind": track_kind, "color_index": track.color_index,
+                            **switches, "device_count": len(device_names), "device_names": device_names})
+        return {"tracks": matches, "total_tracks": len(tracks), "set_generation": self.generation}
+
+    def color_scenes(self, scene_indices, color_index):
+        """Color each selected scene once, validating the entire list before opening an undo step."""
+        if not isinstance(scene_indices, list):
+            raise ValueError("scene_indices must be an array")
+        color_index = integer(color_index, "color_index")
+        scenes = self.song.scenes
+        indices = list(dict.fromkeys(integer(i, "scene_index", 0, len(scenes) - 1) for i in scene_indices))
+        if indices:
+            with self.undo_step():
+                for i in indices:
+                    scenes[i].color_index = color_index
+        return {"scene_indices": indices, "color_index": color_index, "updated_count": len(indices),
+                "set_generation": self.generation}
 
     def edit_scene(self, action, scene_index=None, name=None, color_index=None, tempo=..., tempo_enabled=None):
         if tempo is not ... or tempo_enabled is not None:
@@ -921,6 +974,34 @@ class Operations:
             parameters.append({"index": i, **info, "str_for_value": formatted, "value_string": formatted})
         return {**fields(device, "name", "class_name", "is_active"), "parameters": parameters}
 
+    def track_chain_summary(self, track_index, track_type="track"):
+        """Summarize top-level devices, keeping Live's original parameter indices."""
+        track = self.track(track_index, track_type)
+        devices = []
+        for i, device in enumerate(track.devices):
+            key, fallback = [], []
+            for j, param in enumerate(device.parameters):
+                name = param.name
+                original = getattr(param, "original_name", name)
+                names = {re.sub(r"[\W_]+", " ", label.casefold()).strip() for label in (name, original)}
+                if "device on" in names:
+                    continue
+                entry = (j, name, param)
+                if any(KEY_PARAMETER.search(label) for label in names):
+                    key.append(entry)
+                    if len(key) == 8:
+                        break
+                elif len(fallback) < 4:
+                    fallback.append(entry)
+            parameters = []
+            for j, name, param in key or fallback:
+                value = param.value
+                parameters.append({"index": j, "name": name, "value": value, "display": value_string(param, value)})
+            devices.append({"index": i, **fields(device, "name", "class_name"), "enabled": bool(device.is_active),
+                            "key_params": parameters})
+        return {"track_index": track_index, "track_type": track_type, "track_name": track.name,
+                "devices": devices, "set_generation": self.generation}
+
     @staticmethod
     def note_values(note):
         if not isinstance(note, dict) or not {"pitch", "start_time", "duration"} <= note.keys() <= set(NOTE_FIELDS):
@@ -1107,6 +1188,42 @@ class Operations:
             setattr(track, key, value)
         return {"parameters": [{"name": p.name, "value": p.value} for p, _ in writes],
                 "switches": {key: getattr(track, key) for key, _ in switches}}
+
+    def snapshot_mixer(self, action, name="default"):
+        """Keep named regular-track mixer snapshots for the current Set only."""
+        if action not in ("save", "restore", "list", "delete"):
+            raise ValueError("Expected save, restore, list or delete")
+        name = text(name, "name")
+        snapshots = self._mixer_snapshots
+        track_count = 0
+        if action == "save":
+            snapshot = [(track, self.mixer_switches(track)) for track in self.song.tracks]
+            snapshots[name] = snapshot
+            track_count = len(snapshot)
+        elif action in ("restore", "delete"):
+            if name not in snapshots:
+                raise ValueError(f"Mixer snapshot {name!r} does not exist")
+            snapshot = snapshots[name]
+            track_count = len(snapshot)
+            if action == "delete":
+                del snapshots[name]
+            else:
+                tracks = tuple(self.song.tracks)
+                # Live wrappers compare by object identity even when their Python wrappers differ.
+                if len(tracks) != track_count or any(track != saved for track, (saved, _) in zip(tracks, snapshot)):
+                    raise ValueError("Track layout changed since the mixer snapshot was saved")
+                writes = []
+                for track, (_, target) in zip(tracks, snapshot):
+                    current = self.mixer_switches(track)
+                    if (current["arm"] is None) != (target["arm"] is None):
+                        raise ValueError(f"Arm availability changed for track {track.name!r}")
+                    writes.extend((track, key, value) for key, value in target.items() if value != current[key])
+                with self.undo_step():
+                    # Release old switches before setting new ones (notably record arm).
+                    for track, key, value in sorted(writes, key=lambda write: write[2]):
+                        setattr(track, key, value)
+        return {"action": action, "name": name, "track_count": track_count, "snapshots": sorted(snapshots),
+                "set_generation": self.generation}
 
     def playback(self, action, track_index=None, clip_index=None, scene_index=None, quantized=True):
         if action == "play":
