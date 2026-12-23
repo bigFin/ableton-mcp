@@ -208,6 +208,21 @@ class MixAudioTests(unittest.TestCase):
         self.assertAlmostEqual(metrics['loudness']['true_peak_dbtp'], -7.96, delta=0.03)
         self.assertGreater(metrics['stereo']['correlation'], 0.99)
 
+    def test_bar_cap_rejects_excess_and_allows_normal_bpm_retry(self):
+        # The maximum valid BPM puts 16 samples in each 4/4 bar.
+        bar_frames = 16
+        bpm = 240 * RATE / bar_frames
+        path = self.wav('bar cap', lambda t: (0, 0), seconds=4097 * bar_frames / RATE)
+
+        with self.assertRaisesRegex(ValueError, 'limited to 4096 bars'):
+            analyze_audio(path, bpm=bpm)
+        bars = analyze_audio(path, bpm=120)['dynamics']['bars']
+        self.assertEqual([bar['bar'] for bar in bars], [1])
+
+        bars = analyze_audio(path, bpm=bpm, offset_s=bar_frames / RATE)['dynamics']['bars']
+        self.assertEqual(len(bars), 4096)
+        self.assertEqual((bars[0]['bar'], bars[-1]['bar']), (1, 4096))
+
     def test_mp3_flac_stereo_and_non_48khz_mono(self):
         path = self.wav('mono 44k', lambda t: (0.4 * tone(80, t),), rate=44100, channels=1)
         baseline = analyze_audio(path)

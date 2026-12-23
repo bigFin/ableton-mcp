@@ -10,6 +10,8 @@ from tempfile import TemporaryFile
 
 from .audio import BANDS, FIR_DELAY, RATE, _offset_frames, _validate_bpm
 
+MAX_ANALYSIS_BARS = 4096
+
 _WINDOW = RATE // 20  # 50 ms
 _WIDTH = 4  # dry L/R, then sub L/R in the same PCM frame
 _FRAME_BYTES = _WIDTH * 4
@@ -182,6 +184,9 @@ def _bars(pcm, frames, bpm, offset):
         bar += 1
         if stop <= start:
             continue
+        if len(result) == MAX_ANALYSIS_BARS:
+            raise ValueError(f'Per-bar mix analysis is limited to {MAX_ANALYSIS_BARS} bars; '
+                             'shorten the input, check bpm, or omit bpm to skip bar analysis')
         energy = peak = silent = windows = 0
         for count, values in _windows(pcm, start, stop):
             _, _, ll, rr, frame_peak = _dry_stats(values)
@@ -252,8 +257,9 @@ def analyze_audio(path, *, bpm=None, offset_s=0.0):
 
     With BPM, ``offset_s`` marks bar 1's downbeat (4/4). A positive offset
     excludes the pickup from bar stats only; negative offsets and partial
-    bars use just the audible file extent. File and bar silence ratios count
-    50 ms windows below -40 dBFS RMS, including a final partial window.
+    bars use just the audible file extent. More than 4096 bars raises
+    ValueError. File and bar silence ratios count 50 ms windows below
+    -40 dBFS RMS, including a final partial window.
 
     ``transient_spikiness`` is the largest peak-to-RMS gap in dB within any
     non-silent 50 ms window. Mono drop is the RMS loss from averaging L/R;

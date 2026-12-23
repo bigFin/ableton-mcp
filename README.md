@@ -102,7 +102,7 @@ Point your MCP client at `ableton-mcp` as a local stdio command (running with no
 
 Start a session by calling `read_set` to confirm the bridge is live and obtain the current `set_generation` token.
 
-## Tool Reference (32 tools)
+## Tool Reference (52 tools)
 
 All indices are zero-based. Session `clip_index` is the scene index (including empty slots). Where `track_type` is accepted, it defaults to `track` and also accepts `return` or `master` (index `0`). Pass `set_generation` from `read_set` to guard writes against switching Sets.
 
@@ -115,6 +115,8 @@ All indices are zero-based. Session `clip_index` is the scene index (including e
 | `read_clip` | Session or Arrangement clip timing and MIDI notes; supports `region`, `include_notes: false`, and Session `envelope` checks. |
 | `read_device` | Raw and formatted (`str_for_value`) device parameters at a nested `device_path`. |
 | `read_arrangement` | Arrangement clips for one track or all tracks with Arrangement clips, plus transport and loop state. |
+| `find_tracks` | Filter regular tracks by case-insensitive name substring, kind (MIDI, audio, or group), or mute, solo, and arm state without reading clip slots. |
+| `track_chain_summary` | Compact overview of one track's devices, enabled states, and key parameters. |
 | `library_search` | Bounded search over a Live Browser scope (`user_library`, `packs`, `sounds`, `drums`, `instruments`, `audio_effects`, `midi_effects`, `plugins`) returning exact paths and URIs. |
 
 ### Compose, Edit & Automate
@@ -122,29 +124,41 @@ All indices are zero-based. Session `clip_index` is the scene index (including e
 | Tool | Purpose |
 | --- | --- |
 | `edit_scene` | Create, duplicate, rename, or delete a Session scene. Set launch BPM with `action: "tempo"` and `tempo: 140` or pass tempo on create, rename, or color. Disable with `tempo: null` or `tempo_enabled: false`. `read_set` reports both fields. The last scene cannot be deleted. |
+| `build_scene` | Append a scene (`scene_index: -1`) or fill empty slots in an existing scene with MIDI clips, notes, and stepped envelopes across multiple tracks in one undo step. |
+| `color_scenes` | Apply one `color_index` to multiple Session scenes in a single undo step. |
 | `edit_clip` | One-shot MIDI clip create (with optional `notes` and `color_index`), duplicate, delete, rename, or loop/marker/color settings in Session or Arrangement. |
 | `edit_notes` | Append MIDI notes or surgically `replace_pitch`, `replace_region`, or `replace_all` without disturbing unaffected notes. |
-| `edit_envelopes` | Read (sampled or event range), replace (steps), or clear a Session clip envelope for any device parameter or mixer `volume`, `pan`, or `send:<index>`. |
+| `edit_envelopes` | Read (sampled or event range), replace (steps or ramps), or clear a Session clip envelope for a device parameter or mixer `volume`, `pan`, or `send:<index>`. |
 | `edit_device` | Set device parameters by name/index using raw `value` or human `display_value` (`"135 Hz"`, `"-1.5 dB"`, `"Analog Clip"`), or toggle Device On, with verified readback. |
+| `delete_device` | Remove a device by `device_path` from a regular, return, or master track, including inside racks. |
 | `edit_mixer` | Set volume (`gain` alias), pan, mute, solo, arm, or sends in Live's raw parameter units. |
+| `snapshot_mixer` | Save, restore, list, or delete in-memory snapshots of regular-track mute, solo, and arm state for the current Set. Restore refuses if the track layout changed. |
 | `edit_song` | Set tempo, scale, playhead (`current_song_time`), Arrangement loop, metronome, or `back_to_arranger`. |
 | `create_track` | Append a MIDI or audio track without shifting existing track indices. |
 | `rename_track` | Rename a regular, return, or master track. |
 | `arrange_clip` | Copy a Session clip to the same track in Arrangement at a beat position. |
+| `arrange_scene` | Copy populated Session clips from a scene to their own tracks in Arrangement at a beat position. Optionally filter by `track_indices`; one undo step covers the copy. |
+| `cue_points` | List, jump to, create, rename, or delete Arrangement locators. Create at a time in beats or at the stopped playhead; select existing locators by index or exact, unambiguous name. |
 | `clear_arrangement` | Delete all Arrangement clips on one non-group track or across all non-group tracks. |
 | `load_preset` | Load a `.adg`/`.adv`/`.amxd`/Browser preset onto an existing track by exact scope/path and restores prior track selection. |
 | `undo_redo` | Check `status` or perform one `undo` or `redo` in Live’s shared history, including manual edits. Unavailable steps return `performed: false`. Use outside `batch` and refresh indices with `read_set` after a performed step. |
 | `playback` | Start/stop transport, launch a scene or existing Session clip (refuses empty slots), stop a clip, or stop all clips. |
 | `batch` | Run up to 64 ordered Live operations in a single main-thread tick and a single undo step (per-op results; no rollback on mid-batch error). |
 
-### Audio Feedback & Phrase Maps
+### Audio Feedback & Mix QA
 
 | Tool | Purpose |
 | --- | --- |
-| `capture_audio` | Capture Live's isolated stereo PipeWire output (`1–30 s` or `1–16 bars`, never starts playback) and measure EBU R128 LUFS, true/sample peak, RMS, crest, full/sub stereo correlation, 6-band RMS, and per-bar `phrase_summary` JSON with auto bar-1 downbeat alignment. Optional artifacts: `wav`, `spectrogram`, `phrase_map`. |
-| `compare_audio` | Compare a captured WAV against any WAV/MP3/FLAC reference: loudness-matched 6-band spectral deltas, crest/correlation deltas, 16th-note low-end groove correlation, offset-aware `phrase_summary` diffs, and an optional stacked 1:1 beat-grid `phrase_map` PNG. |
+| `capture_audio` | Capture Live's isolated stereo PipeWire output (`1–30 s` or `1–16 bars`, subject to the 30 s cap) without starting playback. Measures LUFS, peaks, RMS, crest, stereo correlation, and six-band RMS. Includes a per-bar `phrase_summary` when BPM is known. Optional artifacts: `wav`, `spectrogram`, `phrase_map`. |
+| `audition_scene` | Launch a Session scene, capture a bar-length window via PipeWire, sample track meters, and attempt to stop playback even on error. Refuses to interrupt playback unless `interrupt: true`. Optionally compare with `reference_path`. |
+| `compare_audio` | Compare local audio files (WAV/MP3/FLAC): loudness-matched six-band spectral deltas and crest/correlation deltas. With `bpm`, add low-end groove correlation and offset-aware phrase diffs. Optionally save a stacked `phrase_map` PNG. |
+| `analyze_audio` | Measure a local WAV/MP3/FLAC for loudness, true peak, crest, transient spikiness, stereo and sub-bass correlation, mono drop, and spectral balance. Optional `bpm` and downbeat `offset_s` add per-bar RMS, peak, and silence; requests exceeding 4,096 bars are rejected. |
+| `mix_assert` | Check a local audio file against `club_master`, `warm_teaser`, `riddim_space`, or `heavy_rave`. Returns pass/fail, warnings, and fix hints; accepts threshold `overrides`. |
+| `analyze_groove` | Measure swing, timing ahead of or behind the grid, 16-step onset density, offbeat kick ratio, and monotony against a supplied `bpm` and optional downbeat `offset_s`. |
+| `decompose_audio` | Measure four crossover bands, Mid/Side balance, and transient-to-sustain contrast. Set `write_stems: true` for band and Mid/Side WAVs, optionally in `output_dir`. Existing files are not overwritten. |
+| `detect_masking` | Screen two to eight time-aligned stems for pairwise six-band masking (0–100), report the worst bands and fix hints, and estimate ducking depth where measurable. |
 
-Artifacts are only written when requested and saved under `$XDG_CACHE_HOME/ableton-mcp/captures/` (default `~/.cache/ableton-mcp/captures/`). The `phrase_map` PNG is rendered with a pure-stdlib PNG encoder and FFT (Cyan = Mid, Magenta = Side, 30 Hz–12 kHz log-frequency spectrogram, 20–140 Hz bass pulse strip, 120–2000 Hz Side/Mid width strip, and beat/bar grid lines) — no Pillow, NumPy, or Matplotlib required.
+Capture and comparison artifacts are saved under `$XDG_CACHE_HOME/ableton-mcp/captures/` (default `~/.cache/ableton-mcp/captures/`). A reference comparison in `audition_scene` saves a WAV automatically. The `phrase_map` PNG uses a standard-library encoder and FFT: cyan is Mid, magenta is Side, and beat/bar grid lines require BPM. No Pillow, NumPy, or Matplotlib required.
 
 ### Metering & Diagnostics
 
@@ -156,10 +170,15 @@ Artifacts are only written when requested and saved under `$XDG_CACHE_HOME/ablet
 | `doctor` | Local installation diagnostics and bridge ping (works even when Live is offline). |
 | `reload` | Developer tool: hot-reload `Ableton_MCP/operations.py` in-place inside Live (~2 ms) and return a fresh `set_generation`. |
 
-### Set & Wine Lifecycle
+### Live Setup & Lifecycle
 
 | Tool | Purpose |
 | --- | --- |
+| `open_live` | Launch Live, optionally with an existing `.als` file. Set `wait_for_bridge: true` to wait for and report bridge readiness. |
+| `close_live` | Request a graceful quit and report whether Live exited. If Wine window status is available, refuse dirty Sets or blocking dialogs unless `force: true`. Optional `save_first` uses the guarded Wine save helper; a failed save cancels the close. |
+| `setup_live` | MCP equivalent of CLI `setup`: install or repair Remote Script links and enable a Control Surface slot. Supports `dry_run`; close Live before editing `Preferences.cfg`. |
+| `inspect_settings` | Read Control Surface slots, Remote Script links, `Options.txt` entries, and recent audio/plugin log lines without the bridge. |
+| `configure_options_txt` | Add, update, or remove Live options by key via `add` and `remove`. Writes are atomic and back up an existing file; `dry_run` previews changes. |
 | `create_set` | Create a new named `.als` Set from Live's `DefaultLiveSet.als` template (refusing to overwrite existing files) and optionally open it in Live. |
 | `open_set` | Launch an existing local `.als` file via the host launcher (non-blocking). |
 | `app_status` | Read Live's Wine Win32 window state: Set name, dirty `*` flag, modal dialogs, held modifiers, and whether saving is safe. |
@@ -171,9 +190,10 @@ Artifacts are only written when requested and saved under `$XDG_CACHE_HOME/ablet
 | Capability | Linux (Wine) | macOS | Windows | Notes |
 | --- | :---: | :---: | :---: | --- |
 | Core LOM tools (`read_*`, `edit_*`, `batch`, `undo_redo`, `playback`, `library_search`, `load_preset`, `read_meters`, `meter_window`, `telemetry`, `reload`) | Yes | Yes | Yes | Pure Python stdlib over `127.0.0.1:3360`. |
-| `setup`, `doctor`, `create_set`, `open_set` | Yes | Yes | Yes | Auto-discovers Wine prefix, macOS `Library/Preferences`, or Windows `%APPDATA%`. Linux `open_set` uses `ableton-live` on `PATH`. |
-| `compare_audio` | Yes | Yes | Yes | Requires `ffmpeg` on `PATH`. |
-| `capture_audio` | Yes | — | — | Requires Linux PipeWire (`pw-dump`, `pw-record --sample-count`, `pw-link`) and `ffmpeg`. Never captures a desktop sink monitor unless `allow_system_mix: true`. |
+| `setup_live`, `doctor`, `inspect_settings`, `configure_options_txt`, `create_set` | Yes | Yes | Yes | Uses the platform's Live preferences or installation paths. |
+| `open_live`, `open_set`, `close_live` | Yes | Yes | Yes | Linux launch uses `ableton-live` on `PATH`; close needs a supported window manager command. Dirty/dialog checks and `save_first` use the Wine helper, not the native launchers. |
+| Offline audio analysis (`compare_audio`, `analyze_audio`, `mix_assert`, `analyze_groove`, `decompose_audio`, `detect_masking`) | Yes | Yes | Yes | Uses `ffmpeg` on `PATH`; no running Live instance required. |
+| `capture_audio`, `audition_scene` | Yes | — | — | Requires Linux PipeWire (`pw-dump`, `pw-record --sample-count`, `pw-link`) and `ffmpeg`. Never captures a desktop sink monitor unless `allow_system_mix: true`. |
 | `app_status`, `list_dialogs`, `save_set` | Yes | — | — | Uses `bin/ableton-win32-ctl.exe` under `ableton-wine` (or `ABLETON_WINE`). |
 | `bin/push1-pimp` | Yes | — | — | Linux ALSA sequencer (`aconnect`, `aplaymidi`). |
 
