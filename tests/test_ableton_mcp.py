@@ -1587,9 +1587,10 @@ class EndToEndTests(unittest.TestCase):
             "delete_device", "edit_mixer", "playback", "library_search", "load_preset", "batch", "undo_redo", "telemetry", "doctor",
             "edit_scene", "edit_clip", "arrange_clip", "read_arrangement", "clear_arrangement", "edit_song",
             "create_track", "rename_track", "read_meters", "meter_window", "open_set", "create_set",
+            "setup_live", "open_live", "close_live",
             "capture_audio", "compare_audio", "reload", "app_status", "list_dialogs", "save_set",
         })
-        self.assertEqual(len(tools), 34)
+        self.assertEqual(len(tools), 37)
         self.assertTrue(next(t for t in tools if t["name"] == "doctor")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "app_status")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "list_dialogs")["annotations"]["readOnlyHint"])
@@ -1597,7 +1598,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(next(t for t in tools if t["name"] == "compare_audio")["annotations"]["readOnlyHint"])
         batch_methods = next(t for t in tools if t["name"] == "batch")["inputSchema"]["properties"]["ops"]["items"]
         self.assertEqual(set(batch_methods["properties"]["method"]["enum"]),
-                         {t["name"] for t in tools} - {"batch", "undo_redo", "doctor", "open_set", "create_set", "capture_audio",
+                         {t["name"] for t in tools} - {"batch", "undo_redo", "doctor", "setup_live", "open_live", "close_live",
+                                                       "open_set", "create_set", "capture_audio",
                                                        "compare_audio", "meter_window", "reload", "app_status",
                                                        "list_dialogs", "save_set"} | {"ping"})
         edit = self.call("edit_device", track_index=0, device_path=[0, 0, 0],
@@ -1718,7 +1720,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(response["id"])
         self.assertEqual(response["error"]["code"], -32700)
         self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 34)
+        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 37)
         self.assertIn("Choose either", self.call("capture_audio", tick=False, expect_error=True, seconds=1, bars=1))
         self.assertIn("Unsupported capture_audio argument", self.call("capture_audio", tick=False,
                                                                       expect_error=True, cache_dir=self.directory))
@@ -1965,6 +1967,49 @@ class Win32Tests(unittest.TestCase):
         meters = ops.dispatch("read_meters", {"track_indices": [0], "include_returns": True, "include_master": True})
         self.assertEqual(len(meters["meters"]), 3)
         self.assertAlmostEqual(meters["meters"][0]["peak_left"] if "peak_left" in meters["meters"][0] else meters["meters"][0]["left"], 0.42)
+
+    def test_open_live_and_close_live_guards(self):
+        from lib.setup import close_live, open_live
+        launched = []
+        pings = iter([{"ok": False, "error": "booting"}, {"ok": True, "live_version": "12.4.17", "set_generation": "gen1"}])
+        res = open_live(
+            wait_for_bridge=True, timeout_seconds=5, launcher="/usr/bin/fake-ableton",
+            runner=lambda cmd, **kw: launched.append(cmd),
+            ping_fn=lambda port: next(pings),
+        )
+        self.assertEqual(launched, [["/usr/bin/fake-ableton"]])
+        self.assertTrue(res["launched"])
+        self.assertTrue(res["bridge_ready"])
+        self.assertEqual(res["bridge"]["set_generation"], "gen1")
+
+        # Already closed is a clean no-op
+        self.assertEqual(close_live(running_fn=lambda: False)["outcome"], "already_closed")
+
+        # Dirty set refuses without force or save_first
+        dirty_res = close_live(
+            running_fn=lambda: True,
+            status_fn=lambda: {"ok": True, "dirty": True, "set_name": "Demo", "title": "Demo* - Ableton Live 12 Suite"},
+            close_fn=lambda: {"dispatched": True, "method": "fake"},
+        )
+        self.assertFalse(dirty_res["ok"])
+        self.assertEqual(dirty_res["outcome"], "dirty_unsaved")
+
+        # save_first + clean exit succeeds
+        states = iter([True, True, False])
+        saved = []
+        closed = []
+        ok_res = close_live(
+            save_first=True,
+            wait_seconds=2,
+            running_fn=lambda: next(states),
+            save_fn=lambda **kw: saved.append(kw) or {"ok": True, "outcome": "saved_verified"},
+            status_fn=lambda: {"ok": True, "dirty": False, "enabled": True, "popup_blocking": False, "modal_dialogs": []},
+            close_fn=lambda: closed.append(True) or {"dispatched": True, "method": "fake"},
+        )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["outcome"], "closed")
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(closed), 1)
 
 
 class SyntaxTests(unittest.TestCase):

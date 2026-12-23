@@ -1,6 +1,7 @@
 """Host-side installation, diagnostics, and launching for Ableton Live."""
 
 import csv
+import json
 import os
 import shlex
 import shutil
@@ -13,6 +14,7 @@ import tempfile
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic, sleep
 
 from remote_script.Ableton_MCP.wire import read_frame, write_frame
 
@@ -50,6 +52,161 @@ def open_set(path, *, launcher=None, runner=None):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     return {"launched": True, "path": target, "launcher": executable}
+
+
+def open_live(path=None, *, wait_for_bridge=False, timeout_seconds=45, port=None,
+              launcher=None, runner=None, ping_fn=None):
+    """Launch Ableton Live (optionally with a .als path) and optionally wait for the MCP bridge."""
+    if type(wait_for_bridge) is not bool:
+        raise ValueError("wait_for_bridge must be a boolean")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 1 <= timeout_seconds <= 120:
+        raise ValueError("timeout_seconds must be a number between 1 and 120")
+
+    if path is not None:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("path must be a non-empty string")
+        result = open_set(path, launcher=launcher, runner=runner)
+    else:
+        if sys.platform == "darwin":
+            command = ["open", "-a", "Ableton Live 12 Suite"]
+        elif sys.platform == "linux":
+            executable = shutil.which("ableton-live") if launcher is None else str(launcher)
+            if not executable:
+                raise RuntimeError("Cannot find ableton-live on PATH")
+            command = [executable]
+        elif os.name == "nt":
+            program_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+            exes = sorted(program_data.glob("Ableton/Live */Program/Ableton Live *.exe"), reverse=True)
+            if not exes:
+                raise RuntimeError("Could not locate Ableton Live executable under ProgramData")
+            command = [str(exes[0])]
+        else:
+            raise RuntimeError(f"Launching Ableton Live is not supported on {sys.platform}")
+        (subprocess.Popen if runner is None else runner)(
+            command, start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        result = {"launched": True, "path": None, "launcher": command[0]}
+
+    if wait_for_bridge:
+        check = _bridge_ping if ping_fn is None else ping_fn
+        bridge_port = os.environ.get("ABLETON_MCP_PORT", "3360") if port is None else port
+        deadline = monotonic() + float(timeout_seconds)
+        bridge = check(bridge_port)
+        while not bridge.get("ok") and monotonic() < deadline:
+            sleep(min(0.5, max(0.05, deadline - monotonic())))
+            bridge = check(bridge_port)
+        result["bridge_ready"] = bool(bridge.get("ok"))
+        result["bridge"] = bridge
+    return result
+
+
+def _dispatch_graceful_close():
+    """Ask the host window manager or OS to gracefully close Ableton Live (WM_CLOSE / quit)."""
+    if sys.platform == "darwin":
+        proc = subprocess.run(
+            ["osascript", "-e", 'tell application "Ableton Live 12 Suite" to quit'],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            return {"dispatched": True, "method": "osascript"}
+        return {"dispatched": False, "method": "osascript", "error": proc.stderr.strip() or "osascript failed"}
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["taskkill", "/IM", "Ableton Live*.exe"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            return {"dispatched": True, "method": "taskkill"}
+        return {"dispatched": False, "method": "taskkill", "error": proc.stderr.strip() or "taskkill failed"}
+
+    if sys.platform.startswith("linux"):
+        niri = shutil.which("niri")
+        if niri:
+            probe = subprocess.run([niri, "msg", "-j", "windows"], capture_output=True, text=True, timeout=5, check=False)
+            if probe.returncode == 0:
+                try:
+                    windows = json.loads(probe.stdout)
+                except ValueError:
+                    windows = []
+                live_wins = [w for w in windows if "Ableton Live" in (w.get("title") or "")]
+                if live_wins:
+                    for win in live_wins:
+                        subprocess.run([niri, "msg", "action", "close-window", "--id", str(win["id"])],
+                                       capture_output=True, text=True, timeout=5, check=False)
+                    return {"dispatched": True, "method": "niri", "window_ids": [w["id"] for w in live_wins]}
+        xdotool = shutil.which("xdotool")
+        if xdotool:
+            probe = subprocess.run([xdotool, "search", "--name", "Ableton Live"],
+                                   capture_output=True, text=True, timeout=5, check=False)
+            wids = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+            if wids:
+                for wid in wids:
+                    subprocess.run([xdotool, "windowclose", wid], capture_output=True, text=True, timeout=5, check=False)
+                return {"dispatched": True, "method": "xdotool", "window_ids": wids}
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl:
+            proc = subprocess.run([wmctrl, "-c", "Ableton Live"], capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0:
+                return {"dispatched": True, "method": "wmctrl"}
+    return {"dispatched": False, "method": None, "error": "No supported graceful window-close mechanism found"}
+
+
+def close_live(*, save_first=False, force=False, wait_seconds=15, expected_set=None, als_path=None,
+               set_generation=None, save_fn=None, status_fn=None, running_fn=None, close_fn=None):
+    """Gracefully close Ableton Live after verifying there are no unsaved changes or blocking dialogs."""
+    if type(save_first) is not bool:
+        raise ValueError("save_first must be a boolean")
+    if type(force) is not bool:
+        raise ValueError("force must be a boolean")
+    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int) or not 1 <= wait_seconds <= 60:
+        raise ValueError("wait_seconds must be an integer between 1 and 60")
+
+    check_running = is_live_running if running_fn is None else running_fn
+    if check_running() is False:
+        return {"ok": True, "outcome": "already_closed", "live_running": False}
+
+    save_result = None
+    if save_first:
+        if save_fn is None:
+            raise RuntimeError("save_first requires a save handler")
+        save_result = save_fn(expected_set=expected_set, als_path=als_path, set_generation=set_generation)
+        if not save_result.get("ok"):
+            return {"ok": False, "outcome": "save_failed", "save": save_result, "live_running": True}
+
+    if not force and status_fn is not None:
+        try:
+            status = status_fn()
+        except Exception:
+            status = None
+        if isinstance(status, dict) and status.get("ok"):
+            if status.get("dirty"):
+                return {"ok": False, "outcome": "dirty_unsaved", "set_name": status.get("set_name"),
+                        "title": status.get("title"), "live_running": True}
+            if status.get("popup_blocking") or status.get("modal_dialogs") or status.get("enabled") is False:
+                return {"ok": False, "outcome": "blocked_by_dialog",
+                        "modal_dialogs": status.get("modal_dialogs", []), "live_running": True}
+
+    dispatch = (_dispatch_graceful_close if close_fn is None else close_fn)()
+    if not dispatch.get("dispatched"):
+        return {"ok": False, "outcome": "close_dispatch_failed", **dispatch, "live_running": True}
+
+    deadline = monotonic() + wait_seconds
+    still_running = check_running()
+    while still_running is not False and monotonic() < deadline:
+        sleep(min(0.25, max(0.05, deadline - monotonic())))
+        still_running = check_running()
+
+    result = {
+        "ok": still_running is False,
+        "outcome": "closed" if still_running is False else "timeout_still_running",
+        "live_running": bool(still_running),
+        "method": dispatch.get("method"),
+    }
+    if save_result is not None:
+        result["save"] = save_result
+    return result
 
 
 def find_default_template(wine_prefix=None):

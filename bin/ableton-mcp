@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lib.audio import capture_audio, compare_audio  # noqa: E402
-from lib.setup import create_set, open_set, run_doctor, run_setup  # noqa: E402
+from lib.setup import close_live, create_set, open_live, open_set, run_doctor, run_setup  # noqa: E402
 from lib.win32 import app_status, list_dialogs, save_set  # noqa: E402
 from remote_script.Ableton_MCP.operations import BROWSER_SCOPES  # noqa: E402
 from remote_script.Ableton_MCP.wire import read_frame, rpc_error, rpc_result, write_frame  # noqa: E402
@@ -180,6 +180,17 @@ TOOLS.append({"name": "save_set", "description": "Guarded, focus-free Save (Ctrl
                                   "force": BOOL | {"default": False, "description": "Dispatch even if the title looks clean; all safety guards still apply."}})})
 TOOLS.append({"name": "doctor", "description": "Read local Ableton setup and bridge diagnostics, even when Live is offline.",
               "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "setup_live", "description": "Install or repair the Ableton_MCP Remote Script symlinks and enable Ableton_MCP in Live's Preferences.cfg (requires Live to be closed unless apply_running is true).",
+              "inputSchema": obj({"slot": INDEX | {"minimum": 0, "maximum": 6},
+                                  "dry_run": BOOL,
+                                  "apply_running": BOOL})})
+TOOLS.append({"name": "open_live", "description": "Launch Ableton Live (optionally opening a specific .als Set) and optionally wait until the Ableton_MCP bridge responds.",
+              "inputSchema": obj({"path": TEXT, "wait_for_bridge": BOOL,
+                                  "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 120}})})
+TOOLS.append({"name": "close_live", "description": "Gracefully close Ableton Live so Preferences.cfg flushes cleanly. Refuses if the Set has unsaved changes or a blocking dialog unless save_first or force is set.",
+              "inputSchema": obj({"save_first": BOOL, "force": BOOL,
+                                  "wait_seconds": INDEX | {"minimum": 1, "maximum": 60},
+                                  "expected_set": TEXT, "als_path": TEXT, "set_generation": TEXT})})
 TOOLS.append({"name": "open_set", "description": "Ask the host to launch an existing .als file in Live. Does not wait for Live to finish opening it.",
               "inputSchema": obj({"path": TEXT}, "path")})
 TOOLS.append({"name": "create_set", "description": "Create a named .als Live Set from a clean template, seed its parent as a Live Project if needed, and optionally open it in Live. Never overwrites existing Sets.",
@@ -369,6 +380,25 @@ def rpc(request):
                 if arguments:
                     raise ValueError("doctor does not take arguments")
                 payload = run_doctor()
+            elif name == "setup_live":
+                if arguments.keys() - {"slot", "dry_run", "apply_running"}:
+                    raise ValueError("Unsupported setup_live argument")
+                payload = run_setup(**arguments)
+            elif name == "open_live":
+                if arguments.keys() - {"path", "wait_for_bridge", "timeout_seconds"}:
+                    raise ValueError("Unsupported open_live argument")
+                payload = open_live(**arguments)
+            elif name == "close_live":
+                if arguments.keys() - {"save_first", "force", "wait_seconds", "expected_set", "als_path", "set_generation"}:
+                    raise ValueError("Unsupported close_live argument")
+                payload = close_live(
+                    **arguments,
+                    save_fn=lambda **kw: save_set(**kw, read_generation=lambda: live_call("read_set", {})["set_generation"]),
+                    status_fn=app_status,
+                )
+                if not payload.get("ok"):
+                    result = {"isError": True, "content": [{"type": "text", "text": json.dumps(payload, allow_nan=False)}]}
+                    return rpc_result(request_id, result)
             elif name == "open_set":
                 if arguments.keys() != {"path"} or not isinstance(arguments["path"], str):
                     raise ValueError("open_set requires only a string path")
