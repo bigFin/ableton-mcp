@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -13,6 +14,7 @@ import sys
 import tempfile
 from collections import deque
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -361,30 +363,47 @@ def enable_control_surface(cfg_path, script_name=SCRIPT_NAME, slot=None, dry_run
     offset = start + sum(len(_encode_name(value)) for row in slots[:slot] for value in row)
     end = offset + sum(len(_encode_name(value)) for value in slots[slot])
     updated = data[:offset] + b"".join(map(_encode_name, (script_name, "None", "None"))) + data[end:]
-    mode = stat.S_IMODE(path.stat().st_mode)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    backup = path.with_name(f"{path.name}.{timestamp}.bak")
+    backup = _replace_preferences_file(path, data, updated)
+    return {"status": "enabled", "slot": slot, "backup": backup}
+
+
+def _read_optional_bytes(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _replace_preferences_file(path, data, updated):
+    """Stage and sync the replacement, backing up existing bytes before the swap."""
+    backup = None
     with tempfile.TemporaryDirectory(prefix=f".{path.name}.", dir=path.parent) as folder:
         tmp = Path(folder) / path.name
         with tmp.open("wb") as stream:
             stream.write(updated)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp.chmod(mode)
-        # Keep the original untouched if creating the backup fails, and never
-        # overwrite a previous backup. Recheck the source before replacing it.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(backup, flags, mode), "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.read_bytes() != data:
-            raise ValueError(f"{path.name} changed during setup; not replacing it (backup: {backup})")
+        if data is not None:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            tmp.chmod(mode)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = path.with_name(f"{path.name}.{timestamp}.bak")
+            # Keep the original untouched if creating the backup fails, and
+            # never overwrite a previous backup.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(backup, flags, mode), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        note = f" (backup: {backup})" if backup is not None else ""
+        if _read_optional_bytes(path) != data:
+            raise ValueError(f"{path.name} changed during setup; not replacing it{note}")
         try:
             os.replace(tmp, path)
         except OSError as exc:
-            raise OSError(f"Could not replace {path}; the backup is at {backup}: {exc}") from exc
-    return {"status": "enabled", "slot": slot, "backup": str(backup)}
+            recovery = f"; the backup is at {backup}" if backup is not None else ""
+            raise OSError(f"Could not replace {path}{recovery}: {exc}") from exc
+    return str(backup) if backup is not None else None
 
 
 def _newest(paths):
@@ -447,6 +466,112 @@ def discover_paths(*, cfg_path=None, log_path=None, remote_scripts_dirs=None, wi
             ]
     dirs = list(dict.fromkeys(Path(p).expanduser().absolute() for p in remote_scripts_dirs if p))
     return {"preferences_cfg": cfg, "log_txt": log, "remote_scripts_dirs": dirs, "script_source": SCRIPT_PATH}
+
+
+def _options_path(preferences_dir, cfg_path, wine_prefix):
+    if preferences_dir is not None:
+        return Path(preferences_dir).expanduser() / "Options.txt"
+    if cfg_path is None:
+        cfg_path = discover_paths(wine_prefix=wine_prefix)["preferences_cfg"]
+    return Path(cfg_path).expanduser().with_name("Options.txt") if cfg_path is not None else None
+
+
+def _active_option(line):
+    entry = line.strip()
+    return entry if entry and not entry.startswith(("#", ";", "//")) else None
+
+
+def _options_lines(data):
+    # Keep the physical newlines and round-trip any undecodable bytes when editing.
+    return list(StringIO((data or b"").decode("utf-8-sig", errors="surrogateescape"), newline=""))
+
+
+def _options_report(path, data):
+    lines = _options_lines(data)
+    return {"path": str(path) if path is not None else None, "exists": data is not None,
+            "entries": list(filter(None, map(_active_option, lines))),
+            "raw_lines": [line.rstrip("\r\n") for line in lines]}
+
+
+def read_options_txt(preferences_dir=None, *, cfg_path=None, wine_prefix=None):
+    """Read Options.txt; raw lines keep whitespace and comments but omit line endings."""
+    path = _options_path(preferences_dir, cfg_path, wine_prefix)
+    return _options_report(path, _read_optional_bytes(path) if path is not None else None)
+
+
+def _option_key(entry):
+    return entry.partition("=")[0].rstrip()
+
+
+def _option_requests(values):
+    result = {}
+    if values is None:
+        return result
+    if isinstance(values, str):
+        values = (values,)
+    for value in values:
+        if not isinstance(value, str) or value.splitlines() != [value] or "\0" in value or "\ufeff" in value:
+            raise ValueError("Options.txt requests must be single option lines")
+        entry = _active_option(value)
+        if entry is None or not _option_key(entry):
+            raise ValueError("Options.txt requests must be non-empty options, not comments")
+        result[_option_key(entry)] = entry
+    return result
+
+
+def configure_options_txt(add=None, remove=None, *, dry_run=False, preferences_dir=None, cfg_path=None,
+                          wine_prefix=None):
+    """Edit Options.txt by key, or preview the result without writing.
+
+    Adds win over removes; replaced lines are reported as removed and added.
+    An existing file is backed up; a newly created file has no backup.
+    """
+    additions, removals = _option_requests(add), _option_requests(remove)
+    path = _options_path(preferences_dir, cfg_path, wine_prefix)
+    if path is None and additions:
+        raise ValueError("No Live Preferences directory found; pass preferences_dir or cfg_path")
+    target = path.resolve() if path is not None else None
+    data = _read_optional_bytes(target) if target is not None else None
+    lines = _options_lines(data)
+    kept, added, removed = [], [], []
+    pending = additions.copy()
+    for line in lines:
+        entry = _active_option(line)
+        key = _option_key(entry) if entry is not None else None
+        if key in additions:
+            replacement = pending.pop(key, None)
+            if replacement == entry:
+                kept.append(line)
+                continue
+            removed.append(entry)
+            if replacement is not None:
+                added.append(replacement)
+                # Keep indentation and trailing whitespace at the edited line.
+                start = len(line) - len(line.lstrip())
+                kept.append(line[:start] + replacement + line[start + len(entry):])
+        elif key in removals:
+            removed.append(entry)
+        else:
+            kept.append(line)
+    if pending:
+        newline = next((line[len(line.rstrip("\r\n")):] for line in lines if line.endswith(("\r", "\n"))), "\n")
+        if kept and not kept[-1].endswith(("\r", "\n")):
+            kept[-1] += newline
+        added.extend(pending.values())
+        kept.extend(entry + newline for entry in pending.values())
+
+    result = {"path": str(path) if path is not None else None, "status": "unchanged",
+              "added": added, "removed": removed, "entries": list(filter(None, map(_active_option, kept))),
+              "backup": None}
+    if added or removed:
+        if dry_run:
+            result["status"] = "would_update"
+        else:
+            encoding = "utf-8-sig" if data and data.startswith(b"\xef\xbb\xbf") else "utf-8"
+            updated = "".join(kept).encode(encoding, errors="surrogateescape")
+            result["backup"] = _replace_preferences_file(target, data, updated)
+            result["status"] = "updated"
+    return result
 
 
 def _live_executable(value):
@@ -572,6 +697,47 @@ def _script_link(directory, source, *, install=False, dry_run=False):
         return {**status, "status": "linked", "target": str(source)}
     except (OSError, RuntimeError) as exc:
         return {"path": str(path), "status": "error", "error": str(exc)}
+
+
+_AUDIO_SETTING = re.compile(
+    r"\b(?:audio\s+driver|driver\s+type|(?:input|output)\s+device|sample[\s_-]*rate|buffer[\s_-]*size)\s*[:=]",
+    re.IGNORECASE,
+)
+_VST3 = re.compile(r"\bvst[\s-]*3(?!\d)", re.IGNORECASE)
+_PLUGIN_SCAN = re.compile(r"scan|folder|director(?:y|ies)|\bpaths?\b", re.IGNORECASE)
+
+
+def _settings_log_status(path):
+    result = {"audio_lines": [], "plugin_lines": []}
+    if path is None:
+        return result
+    audio, plugins = deque(maxlen=10), deque(maxlen=10)
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if _AUDIO_SETTING.search(line):
+                    audio.append(line.rstrip("\r\n"))
+                if _VST3.search(line) and _PLUGIN_SCAN.search(line):
+                    plugins.append(line.rstrip("\r\n"))
+    except OSError as exc:
+        result["error"] = str(exc)
+    return {**result, "audio_lines": list(audio), "plugin_lines": list(plugins)}
+
+
+def inspect_settings(*, cfg_path=None, log_path=None, remote_scripts_dirs=None, wine_prefix=None):
+    """Inspect local Live settings and recent log evidence without writing or using the bridge."""
+    paths = discover_paths(cfg_path=cfg_path, log_path=log_path, remote_scripts_dirs=remote_scripts_dirs,
+                           wine_prefix=wine_prefix)
+    cfg = paths["preferences_cfg"]
+    try:
+        options = read_options_txt(cfg_path=cfg) if cfg is not None else _options_report(None, None)
+    except OSError as exc:
+        path = _options_path(None, cfg, None)
+        options = {**_options_report(path, None), "exists": None, "error": str(exc)}
+    return {"paths": _path_status(paths), "live_running": is_live_running(),
+            "control_surface": _surface_status(cfg),
+            "symlinks": [_script_link(p, paths["script_source"]) for p in paths["remote_scripts_dirs"]],
+            "options_txt": options, "log": _settings_log_status(paths["log_txt"])}
 
 
 def run_doctor(*, port=None, **path_overrides):

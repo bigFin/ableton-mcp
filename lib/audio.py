@@ -1,4 +1,4 @@
-"""Host-side PipeWire capture and FFmpeg measurements (no Live transport writes)."""
+"""Host-side PipeWire capture, FFmpeg measurements, and scene audition orchestration."""
 
 import json
 import math
@@ -239,8 +239,12 @@ def analyze(path, run):
     }
 
 
+def _is_valid_bpm(bpm):
+    return type(bpm) in (int, float) and 0 < bpm <= 60 * RATE / 4
+
+
 def _validate_bpm(bpm):
-    if bpm is not None and (type(bpm) not in (int, float) or not 0 < bpm <= 60 * RATE / 4):
+    if bpm is not None and not _is_valid_bpm(bpm):
         raise ValueError("bpm must be positive and finite, with at least one sample per 16th note")
 
 
@@ -283,19 +287,24 @@ def _artifact_root(cache_dir):
     return root, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 
 
-def capture_audio(seconds=None, bars=None, bpm=None, target=None, artifacts=None, allow_system_mix=False,
-                  *, offset_s=None, read_tempo=None, read_transport=None, run=subprocess.run,
-                  popen=subprocess.Popen, cache_dir=None, wait_for_downbeat: bool = False, sleep=time.sleep):
+def _capture_options(target, artifacts, allow_system_mix):
     if type(allow_system_mix) is not bool:
         raise ValueError("allow_system_mix must be a boolean")
-    if type(wait_for_downbeat) is not bool:
-        raise ValueError("wait_for_downbeat must be a boolean")
     if target is not None and not (type(target) is int and target > 0 or isinstance(target, str) and target.strip()):
         raise ValueError("target must be a PipeWire node name or positive ID")
     artifacts = [] if artifacts is None else artifacts
     if (not isinstance(artifacts, list) or len(artifacts) > 3
             or any(a not in ("wav", "spectrogram", "phrase_map") for a in artifacts)):
         raise ValueError("artifacts must be a list containing wav, spectrogram, and/or phrase_map")
+    return artifacts
+
+
+def capture_audio(seconds=None, bars=None, bpm=None, target=None, artifacts=None, allow_system_mix=False,
+                  *, offset_s=None, read_tempo=None, read_transport=None, run=subprocess.run,
+                  popen=subprocess.Popen, cache_dir=None, wait_for_downbeat: bool = False, sleep=time.sleep):
+    if type(wait_for_downbeat) is not bool:
+        raise ValueError("wait_for_downbeat must be a boolean")
+    artifacts = _capture_options(target, artifacts, allow_system_mix)
     seconds, bpm = _capture_window(seconds, bars, bpm, read_tempo)
     delay = auto_offset = 0.0
     if (offset_s is None or wait_for_downbeat) and bpm and read_transport is not None:
@@ -348,6 +357,102 @@ def capture_audio(seconds=None, bars=None, bpm=None, target=None, artifacts=None
                     shutil.copyfileobj(source, output)
                 paths[item] = str(dest)
         return result
+
+
+def audition_scene(
+    scene_index: int,
+    bars: int = 8,
+    bpm: float | None = None,
+    preroll_beats: float = 0.0,
+    interrupt: bool = False,
+    reference_path: str | None = None,
+    artifacts: list[str] | None = None,
+    target: str | int | None = None,
+    allow_system_mix: bool = False,
+    track_indices: list[int] | None = None,
+    *,
+    read_set_fn,
+    play_scene_fn,
+    stop_fn,
+    meter_fn=None,
+    capture_fn=None,
+    compare_fn=None,
+    sleep_fn=None,
+) -> dict:
+    """Launch, capture, and stop a scene before comparing it with a reference.
+
+    The caller supplies Live operations (and any needed Set-generation guards).
+    Callbacks raise on failure. Capture uses the normal 4/4 bar window and its
+    30-second limit. If supplied, meter_fn(track_indices=...) samples after
+    capture, while playback is still running. BPM controls timing, not Live's
+    tempo. Preroll is a fixed wait, not confirmation of a quantized launch.
+    """
+    if type(scene_index) is not int or scene_index < 0:
+        raise ValueError("scene_index must be a non-negative integer")
+    if type(bars) is not int or not 1 <= bars <= 16:
+        raise ValueError("bars must be an integer between 1 and 16")
+    _validate_bpm(bpm)
+    if type(preroll_beats) not in (int, float) or not 0 <= preroll_beats <= 16:
+        raise ValueError("preroll_beats must be between 0 and 16")
+    if type(interrupt) is not bool:
+        raise ValueError("interrupt must be a boolean")
+    if reference_path is not None and (not isinstance(reference_path, str) or not reference_path.strip()):
+        raise ValueError("reference_path must be a non-empty string")
+    if track_indices is not None and (not isinstance(track_indices, list) or len(track_indices) > 128
+                                      or any(type(index) is not int or index < 0 for index in track_indices)):
+        raise ValueError("track_indices must be a list of up to 128 non-negative integers")
+
+    artifacts = list(dict.fromkeys(_capture_options(target, artifacts, allow_system_mix)))
+    if reference_path is not None and "wav" not in artifacts:
+        artifacts.append("wav")
+    capture_fn = capture_audio if capture_fn is None else capture_fn
+    compare_fn = compare_audio if compare_fn is None else compare_fn
+    sleep_fn = time.sleep if sleep_fn is None else sleep_fn
+    for name, callback in (("read_set_fn", read_set_fn), ("play_scene_fn", play_scene_fn),
+                           ("stop_fn", stop_fn), ("capture_fn", capture_fn), ("compare_fn", compare_fn),
+                           ("sleep_fn", sleep_fn), ("meter_fn", meter_fn)):
+        if not callable(callback) and not (name == "meter_fn" and callback is None):
+            raise ValueError(f"{name} must be callable")
+
+    state = read_set_fn()
+    result = {"scene_index": scene_index, "bars": bars}
+    if state.get("is_playing") and not interrupt:
+        return {"ok": False, "outcome": "already_playing", **result}
+
+    scenes = state.get("scenes")
+    if scenes is not None and scene_index >= len(scenes):
+        raise ValueError("scene_index is out of range for the current Set")
+    tracks = state.get("tracks")
+    if meter_fn is not None and track_indices is not None and tracks is not None:
+        if any(index >= len(tracks) for index in track_indices):
+            raise ValueError("track_indices contains an index out of range for the current Set")
+    if bpm is None:
+        scene = scenes[scene_index] if scenes is not None else {}
+        scene_tempo = scene.get("tempo") if scene.get("tempo_enabled") else None
+        song_tempo = state.get("tempo")
+        bpm = next(tempo for tempo in (scene_tempo, song_tempo, 120.0) if _is_valid_bpm(tempo))
+    preroll_seconds = preroll_beats * 60.0 / bpm
+    if not math.isfinite(preroll_seconds):
+        raise ValueError("preroll_beats and bpm must give a finite preroll duration")
+
+    # A launch can reach Live even if its callback raises (for example on a lost reply).
+    try:
+        play_scene_fn(scene_index)
+        if preroll_seconds:
+            sleep_fn(preroll_seconds)
+        capture = capture_fn(bars=bars, bpm=bpm, target=target, artifacts=artifacts,
+                             allow_system_mix=allow_system_mix)
+        if meter_fn is not None:
+            result["meters"] = meter_fn(track_indices=track_indices)
+    finally:
+        stop_fn()
+
+    result.update(ok=True, bpm=bpm, capture=capture)
+    if reference_path is not None:
+        wav_path = capture.get("artifacts", {}).get("wav")
+        if wav_path:
+            result["comparison"] = compare_fn(wav_path, reference_path, bpm=bpm)
+    return result
 
 
 def _normalize_audio_to_wav(src_path, dest_wav, run):

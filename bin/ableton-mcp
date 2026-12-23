@@ -14,8 +14,17 @@ from pathlib import Path
 # Resolve from the checkout even when the executable is invoked via a symlink.
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from lib.audio import capture_audio, compare_audio  # noqa: E402
-from lib.setup import close_live, create_set, open_live, open_set, run_doctor, run_setup  # noqa: E402
+from lib.audio import audition_scene, capture_audio, compare_audio  # noqa: E402
+from lib.setup import (  # noqa: E402
+    close_live,
+    configure_options_txt,
+    create_set,
+    inspect_settings,
+    open_live,
+    open_set,
+    run_doctor,
+    run_setup,
+)
 from lib.win32 import app_status, list_dialogs, save_set  # noqa: E402
 from remote_script.Ableton_MCP.operations import BROWSER_SCOPES  # noqa: E402
 from remote_script.Ableton_MCP.wire import read_frame, rpc_error, rpc_result, write_frame  # noqa: E402
@@ -109,6 +118,22 @@ TOOLS = [
          required_by_action={"create": ("length",), "duplicate": ("target_clip_index",), "rename": ("name",)}),
     tool("arrange_clip", "Copy an existing Session clip to the same track in Arrangement at a time in beats.",
          CLIP | {"time": NONNEGATIVE}, "track_index", "clip_index", "time"),
+    tool("arrange_scene", "Copy all populated Session clips in a scene (optionally filtered by track_indices) into Arrangement at a time in beats in one undo step.",
+         {"scene_index": INDEX, "time": NONNEGATIVE, "track_indices": arr(INDEX, 128)}, "scene_index", "time"),
+    tool("build_scene", "Create or populate a scene with MIDI clips, notes, and envelopes across multiple tracks in one undo step.",
+         {"tracks": arr(obj({"track_index": INDEX, "length": POSITIVE, "name": TEXT, "color_index": INDEX,
+                             "notes": arr(NOTE, 8192),
+                             "envelopes": arr(obj(ENVELOPE | {
+                                 "steps": arr(obj({"time": NUM, "duration": POSITIVE, "value": NUM},
+                                                  "time", "duration", "value"), 1024),
+                                 "ramps": arr(RAMP, 64),
+                             }, "parameter"), 64)}, "track_index", "length"), 64, 1),
+          "scene_index": INDEX | {"minimum": -1}, "name": TEXT, "color_index": INDEX,
+          "tempo": {"type": ["number", "null"], "exclusiveMinimum": 0}, "tempo_enabled": BOOL}, "tracks"),
+    tool("cue_points", "Read, jump to, create, rename, or delete Arrangement cue points (locators).",
+         {"action": enum("read", "jump", "create", "delete", "rename"),
+          "cue_index": INDEX, "name": TEXT, "new_name": TEXT, "time": NONNEGATIVE},
+         "action", required_by_action={"rename": ("new_name",)}),
     tool("read_arrangement", "Read a track's Arrangement clips, or all regular tracks with Arrangement clips, plus transport and loop state.",
          {"track_index": INDEX}),
     tool("clear_arrangement", "Delete all Arrangement clips on a specific non-group track, or across all non-group tracks when track_index is omitted.",
@@ -180,6 +205,17 @@ TOOLS.append({"name": "save_set", "description": "Guarded, focus-free Save (Ctrl
                                   "force": BOOL | {"default": False, "description": "Dispatch even if the title looks clean; all safety guards still apply."}})})
 TOOLS.append({"name": "doctor", "description": "Read local Ableton setup and bridge diagnostics, even when Live is offline.",
               "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "inspect_settings", "description": "Read-only snapshot of local Live settings: Control Surface slots, Remote Script symlinks, Options.txt entries, and recent Log.txt audio/plugin lines.",
+              "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "configure_options_txt", "description": "Idempotently add, update, or remove flags in Live's Options.txt with atomic writes and timestamped backups.",
+              "inputSchema": obj({"add": arr(TEXT, 64), "remove": arr(TEXT, 64), "dry_run": BOOL})})
+TOOLS.append({"name": "audition_scene", "description": "One-shot scene audition and self-critique: launches a Session scene, captures PipeWire audio for N bars, samples per-track meters, always stops playback afterward, and optionally compares against a reference track.",
+              "inputSchema": obj({"scene_index": INDEX, "bars": INDEX | {"minimum": 1, "maximum": 16},
+                                  "bpm": POSITIVE, "preroll_beats": NONNEGATIVE | {"maximum": 16},
+                                  "interrupt": BOOL, "reference_path": TEXT,
+                                  "artifacts": arr(enum("wav", "spectrogram", "phrase_map"), 3),
+                                  "target": {"type": ["string", "integer"]}, "allow_system_mix": BOOL,
+                                  "track_indices": arr(INDEX, 128)}, "scene_index")})
 TOOLS.append({"name": "setup_live", "description": "Install or repair the Ableton_MCP Remote Script symlinks and enable Ableton_MCP in Live's Preferences.cfg (requires Live to be closed unless apply_running is true).",
               "inputSchema": obj({"slot": INDEX | {"minimum": 0, "maximum": 6},
                                   "dry_run": BOOL,
@@ -380,6 +416,26 @@ def rpc(request):
                 if arguments:
                     raise ValueError("doctor does not take arguments")
                 payload = run_doctor()
+            elif name == "inspect_settings":
+                if arguments:
+                    raise ValueError("inspect_settings does not take arguments")
+                payload = inspect_settings()
+            elif name == "configure_options_txt":
+                if arguments.keys() - {"add", "remove", "dry_run"}:
+                    raise ValueError("Unsupported configure_options_txt argument")
+                payload = configure_options_txt(**arguments)
+            elif name == "audition_scene":
+                if arguments.keys() - {"scene_index", "bars", "bpm", "preroll_beats", "interrupt",
+                                       "reference_path", "artifacts", "target", "allow_system_mix",
+                                       "track_indices"} or "scene_index" not in arguments:
+                    raise ValueError("audition_scene requires scene_index and optional capture/reference arguments")
+                payload = audition_scene(
+                    **arguments,
+                    read_set_fn=lambda: live_call("read_set", {}),
+                    play_scene_fn=lambda idx: live_call("playback", {"action": "play_scene", "scene_index": idx}),
+                    stop_fn=lambda: live_call("playback", {"action": "stop"}),
+                    meter_fn=lambda track_indices=None: sample_meter_window(seconds=0.5, track_indices=track_indices),
+                )
             elif name == "setup_live":
                 if arguments.keys() - {"slot", "dry_run", "apply_running"}:
                     raise ValueError("Unsupported setup_live argument")

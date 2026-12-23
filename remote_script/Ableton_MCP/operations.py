@@ -4,6 +4,7 @@ import importlib
 import math
 import re
 import sys
+from contextlib import contextmanager
 from time import monotonic
 from uuid import uuid4
 
@@ -12,7 +13,8 @@ from .wire import UnknownMethod
 OPERATIONS = (
     "read_set", "read_track", "read_clip", "read_device", "edit_notes", "edit_envelopes",
     "edit_device", "delete_device", "edit_mixer", "playback", "library_search", "load_preset", "telemetry", "ping",
-    "edit_scene", "edit_clip", "arrange_clip", "read_arrangement", "clear_arrangement",
+    "edit_scene", "build_scene", "edit_clip", "arrange_clip", "arrange_scene", "read_arrangement", "clear_arrangement",
+    "cue_points",
     "edit_song", "create_track", "rename_track", "read_meters",
 )
 BROWSER_SCOPES = (
@@ -226,6 +228,7 @@ class Operations:
         self.get_song = get_song
         self.song = None
         self.generation = None
+        self._undo_song = None
         self.app = live.Application.get_application()
         self.live_version = ".".join(str(getattr(self.app, f"get_{part}_version")())
                                      for part in ("major", "minor", "bugfix"))
@@ -273,6 +276,22 @@ class Operations:
             self.generation = uuid4().hex
         return {"action": action, "performed": performed, "can_undo": bool(song.can_undo),
                 "can_redo": bool(song.can_redo), "set_generation": self.generation}
+
+    @contextmanager
+    def undo_step(self):
+        song = self.song
+        if self._undo_song is not None:
+            if self._undo_song != song:
+                raise ValueError("The Live Set changed during an undo step")
+            yield  # The outer batch already owns the Live undo step.
+            return
+        song.begin_undo_step()
+        self._undo_song = song
+        try:
+            yield
+        finally:
+            self._undo_song = None
+            song.end_undo_step()
 
     def telemetry(self):
         self.refresh_song()
@@ -373,6 +392,64 @@ class Operations:
         return {"scene_index": scene_index, "name": scene.name, "color_index": getattr(scene, "color_index", None),
                 "tempo": getattr(scene, "tempo", None), "tempo_enabled": getattr(scene, "tempo_enabled", None),
                 "set_generation": self.generation}
+
+    def build_scene(self, tracks, scene_index=-1, name=None, color_index=None, tempo=...):
+        """Build MIDI clips in empty slots; validate the whole request before writing."""
+        song = self.song
+        scene_index = integer(scene_index, "scene_index", -1, len(song.scenes) - 1)
+        if name is not None:
+            name = text(name, "name")
+        if color_index is not None:
+            color_index = integer(color_index, "color_index")
+        if tempo is not ... and tempo is not None:
+            tempo = positive(tempo, "tempo")
+        plan = []
+        seen = set()
+        for entry in array(tracks, "tracks", 128):
+            if (not isinstance(entry, dict) or not {"track_index", "length"} <= entry.keys()
+                    or entry.keys() - {"track_index", "length", "name", "color_index", "notes", "envelopes"}):
+                raise ValueError("Each track needs track_index and length; optional fields are name, color_index, "
+                                 "notes and envelopes")
+            index = entry["track_index"]
+            track = self.track(index)
+            if index in seen:
+                raise ValueError(f"Duplicate track_index: {index}")
+            seen.add(index)
+            check_editable(track)
+            if not track.has_midi_input or getattr(track, "is_foldable", False):
+                raise ValueError(f"Track {index} does not support MIDI clips")
+            if scene_index != -1 and indexed(track.clip_slots, scene_index, "clip_index").has_clip:
+                raise ValueError(f"Session slot {scene_index} on track {index} already has a clip")
+            clip_name = text(entry["name"], "name") if "name" in entry else None
+            spec = self.midi_clip_spec(entry)
+            envelopes = []
+            for envelope in array(entry.get("envelopes", []), "envelopes", 128):
+                if (not isinstance(envelope, dict) or not {"parameter", "steps"} <= envelope.keys()
+                        or envelope.keys() - {"device_path", "parameter", "steps"}):
+                    raise ValueError("Each envelope needs parameter and steps, with an optional device_path")
+                param = self.envelope_parameter(track, envelope["parameter"], envelope.get("device_path"))
+                values = self.envelope_steps(envelope["steps"], param)
+                if not values:
+                    raise ValueError("Each envelope requires at least one step")
+                envelopes.append((param, values))
+            plan.append((track, clip_name, spec, envelopes))
+
+        with self.undo_step():
+            if scene_index == -1:
+                scene_index = self.edit_scene("create", name=name, color_index=color_index, tempo=tempo)["scene_index"]
+            elif color_index is not None or name is not None:
+                self.edit_scene("rename" if name is not None else "color", scene_index=scene_index,
+                                name=name, color_index=color_index, tempo=tempo)
+            elif tempo is not ...:
+                self.edit_scene("tempo", scene_index=scene_index, tempo=tempo)
+            for track, clip_name, spec, envelopes in plan:
+                clip = self.create_midi_clip(track.clip_slots[scene_index], spec)
+                if clip_name is not None:
+                    clip.name = clip_name
+                for param, values in envelopes:
+                    self.replace_envelope(clip, param, clip.automation_envelope(param), values)
+        return {"scene_index": scene_index, "name": song.scenes[scene_index].name, "clip_count": len(plan),
+                "envelope_count": sum(len(entry[3]) for entry in plan), "set_generation": self.generation}
 
     def create_track(self, kind="midi", name=None):
         if kind not in ("midi", "audio"):
@@ -501,19 +578,10 @@ class Operations:
             if action == "create":
                 if slot.has_clip:
                     raise ValueError(f"Session slot {clip_index} already has a clip")
-                length = positive(options.get("length"), "length")
-                color_index = integer(options["color_index"], "color_index", 0) if "color_index" in options else None
-                specs = ([self.live.Clip.MidiNoteSpecification(*self.note_values(n))
-                          for n in array(options["notes"], "notes", 8192)]
-                         if "notes" in options else None)
-                slot.create_clip(length)
-                clip = slot.clip
-                if color_index is not None:
-                    clip.color_index = color_index
-                if specs:
-                    clip.add_new_notes(tuple(specs))
-                if specs is not None:
-                    result["note_count"] = len(specs)
+                spec = self.midi_clip_spec(options)
+                clip = self.create_midi_clip(slot, spec)
+                if "notes" in options:
+                    result["note_count"] = len(spec[2])
             else:
                 if not slot.has_clip:
                     raise ValueError(f"Session slot {clip_index} has no clip")
@@ -528,6 +596,24 @@ class Operations:
             if name is not None:
                 clip.name = name
         return {**result, **fields(clip, "name", "length")}
+
+    def midi_clip_spec(self, options):
+        length = positive(options.get("length"), "length")
+        color = integer(options["color_index"], "color_index") if "color_index" in options else None
+        notes = tuple(self.live.Clip.MidiNoteSpecification(*self.note_values(n))
+                      for n in array(options.get("notes", []), "notes", 8192))
+        return length, color, notes
+
+    @staticmethod
+    def create_midi_clip(slot, spec):
+        length, color, notes = spec
+        slot.create_clip(length)
+        clip = slot.clip
+        if color is not None:
+            clip.color_index = color
+        if notes:
+            clip.add_new_notes(notes)
+        return clip
 
     @staticmethod
     def arrangement_clip_summary(clip):
@@ -547,6 +633,31 @@ class Operations:
                 raise RuntimeError("Live did not identify the copied clip; inspect the Arrangement before retrying")
             clip = clips[0]
         return self.arrangement_clip_summary(clip)
+
+    def arrange_scene(self, scene_index, time, track_indices=None):
+        indexed(self.song.scenes, scene_index, "scene_index")
+        time = number(time, "time", 0)
+        if track_indices is None:
+            selected = enumerate(self.song.tracks)
+        else:
+            indices = dict.fromkeys(integer(i, "track_index") for i in array(track_indices, "track_indices", 128))
+            selected = [(i, self.track(i)) for i in indices]
+        populated, skipped, arranged = [], [], []
+        for index, track in selected:
+            slot = indexed(track.clip_slots, scene_index, "clip_index")
+            if slot.is_group_slot or not slot.has_clip:
+                skipped.append(index)
+            else:
+                check_editable(track)
+                populated.append(index)
+        if populated:
+            with self.undo_step():
+                for index in populated:
+                    clip = self.arrange_clip(index, scene_index, time)
+                    arranged.append({"track_index": index, "clip_name": clip["name"],
+                                     "start_time": clip["start_time"], "end_time": clip["end_time"]})
+        return {"scene_index": scene_index, "time": time, "arranged": arranged, "skipped_tracks": skipped,
+                "set_generation": self.generation}
 
     def read_arrangement(self, track_index=None):
         tracks = enumerate(self.song.tracks) if track_index is None else [(track_index, self.track(track_index))]
@@ -578,6 +689,114 @@ class Operations:
                 deleted += 1
             cleared.append({"track_index": i, "name": track.name, "deleted_clips": len(clips)})
         return {"deleted_clips": deleted, "tracks_cleared": cleared, "set_generation": self.generation}
+
+    def cue_points(self, action, cue_index=None, name=None, time=None, new_name=None):
+        """Use index or exact name for existing cues; create at time or the stopped playhead."""
+        if action not in ("read", "jump", "create", "delete", "rename"):
+            raise ValueError(f"Unknown cue point action: {action}")
+        if ((action == "read" and any(v is not None for v in (cue_index, name, time, new_name)))
+                or (action == "create" and cue_index is not None)
+                or (action != "create" and time is not None)
+                or (action != "rename" and new_name is not None)):
+            raise ValueError(f"Incompatible arguments for cue point {action}")
+        song = self.song
+        try:
+            cues = list(song.cue_points)
+        except (AttributeError, NotImplementedError) as exc:
+            raise ValueError("Live does not expose Arrangement cue points") from exc
+        if action == "read":
+            return {"cue_points": [{"index": i, **fields(cue, "name", "time")} for i, cue in enumerate(cues)],
+                    "set_generation": self.generation}
+
+        if name is not None:
+            name = text(name, "name")
+        if action == "create":
+            if time is not None:
+                time = number(time, "time", 0)
+            with self.undo_step():
+                index, cue = self.toggle_cue(cues, time)
+                if name is not None:
+                    self.rename_cue(cue, name)
+        else:
+            if (cue_index is None) == (name is None):
+                raise ValueError("Specify exactly one of cue_index or name")
+            if cue_index is not None:
+                index = integer(cue_index, "cue_index")
+                if index >= len(cues):
+                    raise ValueError(f"Cue point at index {index} was not found")
+                cue = cues[index]
+            else:
+                matches = [(i, cue) for i, cue in enumerate(cues) if cue.name == name]
+                if not matches:
+                    raise ValueError(f"Cue point {name!r} was not found")
+                if len(matches) > 1:
+                    raise ValueError(f"Cue point name {name!r} is ambiguous; use cue_index")
+                index, cue = matches[0]
+
+            if action == "jump":
+                try:
+                    jump = getattr(cue, "jump", None)
+                    if callable(jump):
+                        jump()
+                    else:
+                        song.current_song_time = cue.time
+                except (AttributeError, NotImplementedError) as exc:
+                    raise ValueError("Live does not support jumping to this cue point") from exc
+            elif action == "rename":
+                self.rename_cue(cue, text(new_name, "new_name"))
+            else:
+                deleted = {"index": index, **fields(cue, "name", "time"), "deleted": True}
+                with self.undo_step():
+                    self.toggle_cue(cues, cue.time, delete=True)
+                return {**deleted, "set_generation": self.generation}
+        return {"index": index, **fields(cue, "name", "time"), "set_generation": self.generation}
+
+    @staticmethod
+    def rename_cue(cue, name):
+        try:
+            cue.name = name
+        except (AttributeError, NotImplementedError) as exc:
+            raise ValueError("Live does not support renaming this cue point") from exc
+
+    def toggle_cue(self, cues, time, *, delete=False):
+        song = self.song
+        toggle = getattr(song, "set_or_delete_cue", None)
+        if not callable(toggle):
+            raise ValueError("Live does not support set_or_delete_cue")
+        if song.is_playing:
+            raise ValueError("Stop Live playback before creating or deleting cue points")
+        previous = song.current_song_time
+        target = previous if time is None else time
+        before = {cue.time for cue in cues}
+        if not delete and target in before:
+            raise ValueError(f"A cue point already exists at {target} beats")
+        try:
+            if target != previous:
+                song.current_song_time = target
+            position = song.current_song_time
+            if not math.isclose(position, target, rel_tol=0, abs_tol=1e-6):
+                raise ValueError(f"Live could not position the playhead at {target} beats")
+            selected = getattr(song, "is_cue_point_selected", None)
+            if ((position in before) != delete or (delete and position != target)
+                    or (callable(selected) and bool(selected()) != delete)):
+                raise ValueError("Live is not at the expected cue position; no cue was changed")
+            try:
+                toggle()
+            finally:
+                after = list(song.cue_points)
+                times = {cue.time for cue in after}
+                if times != before or len(after) != len(cues):
+                    self.generation = uuid4().hex
+            expected = before - {target} if delete else before | {position}
+            if times != expected or len(after) != len(cues) + (-1 if delete else 1):
+                raise ValueError("Live did not make the expected cue change; read cue_points before retrying")
+            if not delete:
+                return next((i, cue) for i, cue in enumerate(after) if cue.time == position)
+        except (AttributeError, NotImplementedError) as exc:
+            raise ValueError("Live does not support setting or deleting cue points at the playhead") from exc
+        finally:
+            if song.current_song_time != previous:
+                song.current_song_time = previous
 
     def read_meters(self, track_indices=None, include_returns=True, include_master=True):
         include_returns = boolean(include_returns, "include_returns")
@@ -788,8 +1007,18 @@ class Operations:
             return {"exists": False}
         if mode != "replace" or times is not None or event_range is not None:
             raise ValueError("Invalid envelope mode or incompatible read/replace arguments")
+        values = self.envelope_steps([] if steps is None else steps, param)
+        for ramp in [] if ramps is None else array(ramps, "ramps", 64):
+            extend_envelope_ramp(values, ramp, param)
+        if not values:
+            raise ValueError("replace requires at least one step or ramp; use clear to remove an envelope")
+        self.replace_envelope(clip, param, envelope, values)
+        return {"exists": True, "steps": len(values)}
+
+    @staticmethod
+    def envelope_steps(steps, param):
         values = []
-        for step in [] if steps is None else array(steps, "steps", ENVELOPE_STEP_LIMIT):
+        for step in array(steps, "steps", ENVELOPE_STEP_LIMIT):
             if not isinstance(step, dict) or step.keys() != {"time", "duration", "value"}:
                 raise ValueError("Each step needs time, duration and value")
             t = number(step["time"], "time")
@@ -797,10 +1026,10 @@ class Operations:
             if duration <= 0 or not math.isfinite(t + duration) or t + duration <= t:
                 raise ValueError("Each step needs a positive, finite duration")
             values.append((t, duration, number(step["value"], param.name, param.min, param.max)))
-        for ramp in [] if ramps is None else array(ramps, "ramps", 64):
-            extend_envelope_ramp(values, ramp, param)
-        if not values:
-            raise ValueError("replace requires at least one step or ramp; use clear to remove an envelope")
+        return values
+
+    @staticmethod
+    def replace_envelope(clip, param, envelope, values):
         if envelope is not None:
             clip.clear_envelope(param)
         envelope = clip.automation_envelope(param)
@@ -808,7 +1037,6 @@ class Operations:
             envelope = clip.create_automation_envelope(param)
         for t, duration, value in values:
             envelope.insert_step(t, duration, value)
-        return {"exists": True, "steps": len(values)}
 
     def edit_device(self, track_index, device_path, changes=None, enabled=None, track_type="track"):
         track = self.track(track_index, track_type)
@@ -984,9 +1212,7 @@ class Operations:
                     or op["method"] not in OPERATIONS or not isinstance(op.get("params", {}), dict)):
                 raise ValueError("Each op needs a supported non-batch method and optional params object")
         results = []
-        song = self.song
-        song.begin_undo_step()
-        try:
+        with self.undo_step():
             for op in ops:
                 method = op["method"]
                 try:
@@ -995,6 +1221,4 @@ class Operations:
                     results.append({"method": method, "error": str(exc) or type(exc).__name__})
                 else:
                     results.append({"method": method, "result": result})
-        finally:
-            song.end_undo_step()
         return {"results": results}
