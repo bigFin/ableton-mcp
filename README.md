@@ -121,7 +121,7 @@ All indices are zero-based. Session `clip_index` is the scene index (including e
 
 | Tool | Purpose |
 | --- | --- |
-| `edit_scene` | Create, duplicate, rename, or delete a Session scene (refuses to delete the last scene). |
+| `edit_scene` | Create, duplicate, rename, or delete a Session scene. Set launch BPM with `action: "tempo"` and `tempo: 140` or pass tempo on create, rename, or color. Disable with `tempo: null` or `tempo_enabled: false`. `read_set` reports both fields. The last scene cannot be deleted. |
 | `edit_clip` | One-shot MIDI clip create (with optional `notes` and `color_index`), duplicate, delete, rename, or loop/marker/color settings in Session or Arrangement. |
 | `edit_notes` | Append MIDI notes or surgically `replace_pitch`, `replace_region`, or `replace_all` without disturbing unaffected notes. |
 | `edit_envelopes` | Read (sampled or event range), replace (steps), or clear a Session clip envelope for any device parameter or mixer `volume`, `pan`, or `send:<index>`. |

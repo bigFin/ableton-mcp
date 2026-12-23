@@ -795,7 +795,7 @@ class FakeSong(NS):
 
     def create_scene(self, index):
         index = len(self.scenes) if index == -1 else index
-        self.scenes.insert(index, NS(name="New Scene", fire=Mock()))
+        self.scenes.insert(index, NS(name="New Scene", fire=Mock(), tempo=120., tempo_enabled=False))
         for track in self.tracks:
             track.clip_slots.insert(index, FakeClipSlot())
 
@@ -901,6 +901,25 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(self.live.track.mute)
         self.assertNotEqual(self.call("read_set")["set_generation"], generation)
 
+    def test_scene_tempo(self):
+        self.assertIsNone(self.call("read_set")["scenes"][0]["tempo"])
+        for bad in (0, -1, True, "140"):
+            with self.assertRaises(ValueError):
+                self.call("edit_scene", action="create", tempo=bad)
+        created = self.call("edit_scene", action="create", tempo=124)
+        self.assertTrue(created["tempo_enabled"])
+        self.call("edit_scene", action="create", tempo=140)
+        self.assertEqual([s["tempo"] for s in self.call("read_set")["scenes"][2:]], [124, 140])
+        renamed = self.call("edit_scene", action="rename", scene_index=2, name="House", tempo=124.5)
+        self.assertEqual(renamed["tempo"], 124.5)
+        for params in ({"tempo": None}, {"tempo_enabled": False}):
+            result = self.call("edit_scene", action="tempo", scene_index=2, **params)
+            self.assertFalse(result["tempo_enabled"])
+            self.assertEqual(result["set_generation"], renamed["set_generation"])
+            restored = self.call("edit_scene", action="tempo", scene_index=2, tempo=125)
+            self.assertTrue(restored["tempo_enabled"])
+            self.assertEqual(restored["tempo"], 125)
+
     def test_scene_colors(self):
         with self.assertRaises(ValueError):
             self.call("edit_scene", action="create", color_index=-1)
@@ -913,7 +932,7 @@ class OperationTests(unittest.TestCase):
         colored = self.call("edit_scene", action="color", scene_index=2, color_index=0)
         self.assertEqual(colored["set_generation"], created["set_generation"])
         self.assertEqual(colored["color_index"], 0)
-        self.assertEqual(self.call("read_set")["scenes"][2], {"index": 2, "name": "Bridge", "color_index": 0})
+        self.assertEqual(self.call("read_set")["scenes"][2], {"index": 2, "name": "Bridge", "color_index": 0, "tempo": 120., "tempo_enabled": False})
 
     def test_edit_scene_insert_append_duplicate_rename_and_delete(self):
         old = self.call("read_set")["set_generation"]
@@ -939,7 +958,7 @@ class OperationTests(unittest.TestCase):
             self.call("edit_scene", action="delete", scene_index=0)
         with self.assertRaisesRegex(ValueError, "scene_index"):
             self.call("edit_scene", action="duplicate")
-        self.assertEqual(self.call("read_set")["scenes"], [{"index": 0, "name": "Scene A", "color_index": None}])
+        self.assertEqual(self.call("read_set")["scenes"], [{"index": 0, "name": "Scene A", "color_index": None, "tempo": None, "tempo_enabled": None}])
         self.assertEqual(self.live.track.clip_slots, [self.live.slot])
 
     def test_edit_clip_lifecycle_and_invalid_slot_recovery(self):

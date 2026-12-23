@@ -292,7 +292,9 @@ class Operations:
         return {
             **fields(song, "tempo", "signature_numerator", "signature_denominator", "is_playing",
                      "current_song_time", "scale_name", "scale_mode", "root_note"),
-            "scenes": [{"index": i, "name": scene.name, "color_index": getattr(scene, "color_index", None)}
+            "scenes": [{"index": i, "name": scene.name, "tempo": getattr(scene, "tempo", None),
+                        "tempo_enabled": getattr(scene, "tempo_enabled", None),
+                        "color_index": getattr(scene, "color_index", None)}
                         for i, scene in enumerate(song.scenes)],
             "tracks": [{"index": i, **self.track_summary(t)} for i, t in enumerate(song.tracks)],
             "return_tracks": [{"index": i, **self.track_summary(t)} for i, t in enumerate(song.return_tracks)],
@@ -308,7 +310,24 @@ class Operations:
             return self.song.master_track
         raise ValueError("track_type must be track, return, or master")
 
-    def edit_scene(self, action, scene_index=None, name=None, color_index=None):
+    def edit_scene(self, action, scene_index=None, name=None, color_index=None, tempo=..., tempo_enabled=None):
+        if tempo is not ... or tempo_enabled is not None:
+            if action not in ("create", "rename", "color", "tempo"):
+                raise ValueError(f"{action} does not accept scene tempo")
+            if tempo_enabled is not None:
+                boolean(tempo_enabled, "tempo_enabled")
+            if tempo is None:
+                if tempo_enabled:
+                    raise ValueError("null tempo disables scene tempo")
+                tempo_enabled = False
+            elif tempo is not ...:
+                tempo = number(tempo, "tempo")
+                if tempo <= 0:
+                    raise ValueError("tempo must be positive")
+                if tempo_enabled is None:
+                    tempo_enabled = True
+        elif action == "tempo":
+            raise ValueError("Provide tempo or tempo_enabled")
         song = self.song
         if action == "color" or color_index is not None:
             if action not in ("create", "rename", "color"):
@@ -332,13 +351,13 @@ class Operations:
             song.delete_scene(scene_index)
         elif action == "rename":
             indexed(song.scenes, scene_index, "scene_index").name = text(name, "name")
-        elif action == "color":
+        elif action in ("color", "tempo"):
             indexed(song.scenes, scene_index, "scene_index")
             if name is not None:
-                raise ValueError("color does not accept a name")
+                raise ValueError(f"{action} does not accept a name")
         else:
             raise ValueError(f"Unknown scene action: {action}")
-        if action not in ("rename", "color"):
+        if action not in ("rename", "color", "tempo"):
             self.generation = uuid4().hex
         if action == "delete":
             return {"scene_index": scene_index, "deleted": True, "set_generation": self.generation}
@@ -347,7 +366,12 @@ class Operations:
             scene.name = name
         if color_index is not None:
             scene.color_index = color_index
+        if tempo is not ... and tempo is not None and hasattr(scene, "tempo"):
+            scene.tempo = tempo
+        if tempo_enabled is not None and hasattr(scene, "tempo_enabled"):
+            scene.tempo_enabled = tempo_enabled
         return {"scene_index": scene_index, "name": scene.name, "color_index": getattr(scene, "color_index", None),
+                "tempo": getattr(scene, "tempo", None), "tempo_enabled": getattr(scene, "tempo_enabled", None),
                 "set_generation": self.generation}
 
     def create_track(self, kind="midi", name=None):
