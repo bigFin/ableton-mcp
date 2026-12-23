@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Local stdio MCP adapter for the Ableton_MCP Live Remote Script."""
+
+import argparse
+import itertools
+import json
+import os
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+# Resolve from the checkout even when the executable is invoked via a symlink.
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from lib.audio import capture_audio, compare_audio  # noqa: E402
+from lib.setup import create_set, open_set, run_doctor, run_setup  # noqa: E402
+from lib.win32 import app_status, list_dialogs, save_set  # noqa: E402
+from remote_script.Ableton_MCP.operations import BROWSER_SCOPES  # noqa: E402
+from remote_script.Ableton_MCP.wire import read_frame, rpc_error, rpc_result, write_frame  # noqa: E402
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "ableton-mcp", "version": "0.1.0"}
+IDS = itertools.count(1)
+
+
+def obj(properties, *required):
+    result = {"type": "object", "properties": properties, "additionalProperties": False}
+    if required:
+        result["required"] = list(required)
+    return result
+
+
+def arr(items, maximum, minimum=0):
+    return {"type": "array", "items": items, "maxItems": maximum, "minItems": minimum}
+
+
+def enum(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+INDEX = {"type": "integer", "minimum": 0}
+PITCH = INDEX | {"maximum": 127}
+NUM = {"type": "number"}
+NONNEGATIVE = NUM | {"minimum": 0}
+BOOL = {"type": "boolean"}
+TEXT = {"type": "string", "minLength": 1}
+POSITIVE = NUM | {"exclusiveMinimum": 0}
+TRACK = {"track_index": INDEX, "track_type": enum("track", "return", "master")}
+CLIP = {"track_index": INDEX, "clip_index": INDEX}
+DEVICE_PATH = arr(INDEX, 31, 1) | {"description": "Device index, then zero or more chain/device index pairs."}
+DEVICE = TRACK | {"device_path": DEVICE_PATH}
+SELECTOR = {"anyOf": [INDEX, TEXT], "description": "Device parameter index/name, or mixer volume, pan, send:<index>."}
+ENVELOPE = {"device_path": DEVICE_PATH, "parameter": SELECTOR}
+REGION = obj({"pitch": PITCH, "pitch_span": {"type": "integer", "minimum": 1, "maximum": 128},
+              "start_time": NUM, "time_span": POSITIVE}, "start_time", "time_span")
+NOTE = obj({"pitch": PITCH, "start_time": NUM, "duration": POSITIVE, "velocity": NUM, "mute": BOOL,
+            "probability": NUM, "velocity_deviation": NUM, "release_velocity": NUM}, "pitch", "start_time", "duration")
+RAMP = obj({"start_time": NUM, "end_time": NUM, "start_value": NUM, "end_value": NUM,
+            "curve": enum("linear", "ease") | {"default": "linear"},
+            "step_beats": POSITIVE | {"default": 0.0625}}, "start_time", "end_time", "start_value", "end_value")
+SCOPE = enum(*BROWSER_SCOPES)
+BROWSER_PATH = arr(TEXT, 16, 1)
+PARAM_CHANGE = obj({"parameter": SELECTOR, "value": NUM, "display_value": TEXT}, "parameter") | {
+    "oneOf": [{"required": ["value"]}, {"required": ["display_value"]}],
+}
+CAPTURE_ARGS = {"seconds": NUM | {"minimum": 1, "maximum": 30},
+                "bars": INDEX | {"minimum": 1, "maximum": 16}, "bpm": POSITIVE,
+                "target": {"anyOf": [TEXT, INDEX | {"minimum": 1}]},
+                "artifacts": arr(enum("wav", "spectrogram", "phrase_map"), 3), "allow_system_mix": BOOL,
+                "offset_s": NUM | {"description": "Time of the first phrase downbeat relative to the start of capture, in seconds (default 0)."},
+                "wait_for_downbeat": BOOL | {"default": False, "description": "If bpm is known and playback is running, wait up to 3 seconds for the next downbeat before starting capture. An explicit offset_s still controls phrase analysis."}}
+COMPARE_ARGS = {"target_path": TEXT, "reference_path": TEXT, "bpm": POSITIVE,
+                "phrase_map": BOOL | {"description": "Save one PNG with reference above candidate (default false)."},
+                "target_offset_s": NUM | {"description": "Candidate phrase downbeat time relative to file start in seconds (default 0)."},
+                "reference_offset_s": NUM | {"description": "Reference phrase downbeat time relative to file start in seconds (default 0)."}}
+
+
+def tool(name, description, props, *required, required_by_action=None, **schema_keywords):
+    schema = obj(
+        props | {"set_generation": TEXT | {"description": "Optional guard: use the token from read_set."}}, *required
+    ) | schema_keywords
+    if required_by_action:
+        schema["allOf"] = [{"if": {"properties": {"action": {"const": action}}}, "then": {"required": list(args)}}
+                           for action, args in required_by_action.items()]
+    return {"name": name, "description": description, "inputSchema": schema}
+
+
+TOOLS = [
+    tool("read_set", "Read tempo, meter, scale, scenes, tracks, and the current Set generation.", {}),
+    tool("read_track", "Read a track's mixer, Session slots, and nested devices and drum pads.", TRACK, "track_index"),
+    tool("read_clip", "Read clip timing and MIDI notes. Session clip indices are scene indices; envelope checks are Session-only.",
+         CLIP | {"arrangement": BOOL, "include_notes": BOOL, "region": REGION, "envelope": obj(ENVELOPE, "parameter")},
+         "track_index", "clip_index"),
+    tool("read_device", "Read device parameters, including their formatted values.", DEVICE, "track_index", "device_path"),
+    tool("edit_scene", "Create, duplicate, rename, color, or delete a scene. Create and rename also accept color_index. Create defaults to appending (-1). Duplicate inserts immediately after the source. The last scene cannot be deleted.",
+         {"action": enum("create", "duplicate", "rename", "color", "delete"), "scene_index": INDEX | {"minimum": -1},
+          "name": TEXT, "color_index": INDEX}, "action", required_by_action={"duplicate": ("scene_index",), "rename": ("scene_index", "name"),
+                                                        "color": ("scene_index", "color_index"),
+                                                        "delete": ("scene_index",)}),
+    tool("edit_clip", "Create an empty or populated MIDI clip (optionally with notes and color_index), duplicate a Session clip (replacing the destination clip), or delete a Session clip. Rename or edit settings in Session or Arrangement. Clip timing uses Live's native units.",
+         CLIP | {"action": enum("create", "duplicate", "rename", "delete", "settings"), "name": TEXT,
+                 "length": POSITIVE | {"description": "New MIDI clip length in beats."}, "target_clip_index": INDEX,
+                 "arrangement": BOOL, "looping": BOOL, "loop_start": NUM, "loop_end": NUM,
+                 "start_marker": NUM, "end_marker": NUM, "color_index": INDEX, "notes": arr(NOTE, 8192)},
+         "action", "track_index", "clip_index",
+         required_by_action={"create": ("length",), "duplicate": ("target_clip_index",), "rename": ("name",)}),
+    tool("arrange_clip", "Copy an existing Session clip to the same track in Arrangement at a time in beats.",
+         CLIP | {"time": NONNEGATIVE}, "track_index", "clip_index", "time"),
+    tool("read_arrangement", "Read a track's Arrangement clips, or all regular tracks with Arrangement clips, plus transport and loop state.",
+         {"track_index": INDEX}),
+    tool("clear_arrangement", "Delete all Arrangement clips on a specific non-group track, or across all non-group tracks when track_index is omitted.",
+         {"track_index": INDEX}),
+    tool("edit_song", "Set tempo, scale, playhead, Arrangement loop, metronome, or back_to_arranger. Times and lengths are in beats.",
+         {"tempo": NUM | {"minimum": 20, "maximum": 999}, "root_note": INDEX | {"maximum": 11},
+          "scale_name": TEXT, "scale_mode": BOOL, "current_song_time": NONNEGATIVE, "loop": BOOL,
+          "loop_start": NONNEGATIVE, "loop_length": POSITIVE, "metronome": BOOL, "back_to_arranger": BOOL}),
+    tool("create_track", "Append a new MIDI (default) or audio track without shifting existing indices.",
+         {"kind": enum("midi", "audio"), "name": TEXT}),
+    tool("rename_track", "Rename a regular, return, or master track. Use track_index 0 for master.",
+         TRACK | {"name": TEXT}, "track_index", "name"),
+    tool("edit_notes", "Append or replace MIDI notes. Replacements affect only the stated lane/region, or all notes when requested. Times are in beats.",
+         CLIP | {"mode": enum("append", "replace_pitch", "replace_region", "replace_all"), "arrangement": BOOL,
+                 "notes": arr(NOTE, 8192), "pitch": PITCH, "region": REGION}, "track_index", "clip_index", "mode", "notes"),
+    tool("edit_envelopes", "For a Session clip, read envelope values or events, replace with steps and/or ramps (1024 total steps after expansion), or clear it. Ramps sample in beats and hold the end value for one step.",
+         CLIP | ENVELOPE | {"mode": enum("read", "replace", "clear"), "times": arr(NUM, 1024),
+                           "event_range": obj({"start_time": NUM, "end_time": NUM}, "start_time", "end_time"),
+                           "steps": arr(obj({"time": NUM, "duration": POSITIVE, "value": NUM}, "time", "duration", "value"), 1024),
+                           "ramps": arr(RAMP, 64)},
+         "track_index", "clip_index", "mode", "parameter"),
+    tool("edit_device", "Set parameters by name/index with a raw value or displayed unit/label, or toggle Device On. Returns before and verified readback.",
+         DEVICE | {"enabled": BOOL, "changes": arr(PARAM_CHANGE, 256)},
+         "track_index", "device_path"),
+    tool("delete_device", "Delete a device from a regular, return, or master track, including inside racks. Use track_index 0 for master. Returns the updated track device tree and Set generation.",
+         DEVICE, "track_index", "device_path"),
+    tool("edit_mixer", "Set track mixer controls in Live's raw parameter units (gain is an alias for volume).",
+         TRACK | {"volume": NUM, "gain": NUM, "pan": NUM, "mute": BOOL, "solo": BOOL, "arm": BOOL,
+                  "sends": arr(obj({"index": INDEX, "value": NUM}, "index", "value"), 64)}, "track_index"),
+    tool("playback", "Start/stop playback or launch/stop existing Session clips or scenes.",
+         CLIP | {"action": enum("play", "stop", "play_scene", "play_clip", "stop_clip", "stop_all_clips"),
+                 "scene_index": INDEX, "quantized": BOOL}, "action"),
+    tool("library_search", "Search one Live Browser scope (optionally under a folder path). Results include exact names, paths and URIs.",
+         {"scope": SCOPE, "query": TEXT, "path": BROWSER_PATH, "limit": INDEX | {"minimum": 1, "maximum": 100},
+          "max_depth": INDEX | {"minimum": 1, "maximum": 12}}, "scope", "query"),
+    tool("load_preset", "Load a Browser device/preset using its exact search path onto an existing regular (default), return, or master track. For master, omit track_index or use 0.",
+         TRACK | {"scope": SCOPE, "path": BROWSER_PATH, "uri": TEXT}, "scope", "path",
+         anyOf=[{"required": ["track_index"]},
+                {"required": ["track_type"], "properties": {"track_type": {"const": "master"}}}]),
+    tool("telemetry", "Read Live/Python versions, process usage, Set generation, and timestamped audio settings from Log.txt.", {}),
+    tool("read_meters", "Read one instantaneous snapshot of per-track, return, and master output meters from Live.",
+         {"track_indices": arr(INDEX, 128), "include_returns": BOOL, "include_master": BOOL}),
+]
+TOOLS.append(tool("batch", "Run ordered calls in one Live tick and one undo step. Errors are per-operation; the batch is not rolled back.",
+                  {"ops": arr(obj({"method": enum(*(t["name"] for t in TOOLS), "ping"),
+                                   "params": {"type": "object", "description": "Arguments as in the named tool."}},
+                                  "method"), 64, 1)}, "ops"))
+TOOLS.append(tool("undo_redo", "Check status or undo/redo one step in Live's shared history, including manual edits. "
+                  "After a performed step, call read_set to refresh indices.",
+                  {"action": enum("status", "undo", "redo")}, "action"))
+TOOLS.append({"name": "meter_window", "description": "Sample per-track output meters over a short host-side window (0.1-5.0s) without stalling Live's main thread, returning peak/average levels and silent flags.",
+              "inputSchema": obj({"seconds": NUM | {"minimum": 0.1, "maximum": 5.0},
+                                  "track_indices": arr(INDEX, 128), "include_returns": BOOL,
+                                  "include_master": BOOL, "set_generation": TEXT}),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "compare_audio", "description": "Compare a captured WAV against a WAV/MP3/FLAC reference: loudness-matched spectral deltas, crest/correlation deltas, and, with bpm, the original groove correlation and an offset-aware 4/4 Mid/Side phrase summary. Optionally save a stacked phrase map; the map has no beat grid without bpm.",
+              "inputSchema": obj(COMPARE_ARGS, "target_path", "reference_path"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "reload", "description": "Developer-only: hot-reload Ableton_MCP's operations.py in-place inside Live and return a fresh set_generation. Reread the Set after reloading.",
+              "inputSchema": obj({})})
+TOOLS.append({"name": "app_status", "description": "Read Ableton Live's Win32 window state under Wine: Set name, dirty flag, modal dialogs, active modifiers, and whether saving is safe.",
+              "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "list_dialogs", "description": "List visible modal dialogs or popups owned by Ableton Live's Wine process.",
+              "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "save_set", "description": "Guarded, focus-free Save (Ctrl+S) via Wine Win32. Refuses when a dialog or modifier key is active, on Untitled Sets, or on Set mismatch; optionally verifies .als file mtime and returns explicit outcome.",
+              "inputSchema": obj({"expected_set": TEXT, "als_path": TEXT,
+                                  "wait_ms": INDEX | {"minimum": 200, "maximum": 30000},
+                                  "set_generation": TEXT,
+                                  "force": BOOL | {"default": False, "description": "Dispatch even if the title looks clean; all safety guards still apply."}})})
+TOOLS.append({"name": "doctor", "description": "Read local Ableton setup and bridge diagnostics, even when Live is offline.",
+              "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "open_set", "description": "Ask the host to launch an existing .als file in Live. Does not wait for Live to finish opening it.",
+              "inputSchema": obj({"path": TEXT}, "path")})
+TOOLS.append({"name": "create_set", "description": "Create a named .als Live Set from a clean template, seed its parent as a Live Project if needed, and optionally open it in Live. Never overwrites existing Sets.",
+              "inputSchema": obj({"path": TEXT, "template_path": TEXT, "open_in_live": BOOL}, "path")})
+TOOLS.append({"name": "capture_audio",
+              "description": "Measure Ableton's PipeWire stereo output without starting playback. Default: 4 seconds. Alternatively use bars (tempo defaults to Live tempo or 120). With bpm, include a 4/4 Mid/Side phrase summary for either duration mode. Optionally save a phrase map. Never captures a sink monitor unless allowed.",
+              "inputSchema": obj(CAPTURE_ARGS) | {"not": {"required": ["seconds", "bars"]}}})
+TOOL_NAMES = {t["name"] for t in TOOLS}
+
+AUDIO_LINE = re.compile(r"^(\d{4}-\d\d-\d\dT[0-9:.+Z-]+): \w+: Audio In Out: ([^:]+):\s*(.*?)\s*$")
+AUDIO_FIELDS = {"Driver Type": "driver_type", "Input Device": "input_device", "Output Device": "output_device",
+                "Sample Rate": "sample_rate_hz", "Input Buffer Size": "input_buffer_samples",
+                "Output Buffer Size": "output_buffer_samples"}
+
+
+def latest_log():
+    override = os.environ.get("ABLETON_MCP_LOG")
+    if override:
+        return Path(override).expanduser()
+    home = Path.home()
+    prefix = Path(os.environ.get("WINEPREFIX") or home / ".wine-ableton").expanduser()
+    candidates = list(prefix.glob("drive_c/users/*/AppData/Roaming/Ableton/Live */Preferences/Log.txt"))
+    if sys.platform == "darwin":
+        candidates.extend((home / "Library/Preferences/Ableton").glob("Live */Log.txt"))
+    elif sys.platform == "win32":
+        roaming = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
+        candidates.extend((roaming / "Ableton").glob("Live */Preferences/Log.txt"))
+    return max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
+
+
+def audio_telemetry():
+    """Use one settings snapshot; never carry an old buffer into a newer driver block."""
+    path = None
+    try:
+        path = latest_log()
+        if path is None:
+            return {"status": "unavailable", "reason": "No Live Log.txt found; set ABLETON_MCP_LOG to override"}
+        snapshot = {}
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if ": info: Started: Live " in line:
+                    snapshot = {}
+                    continue
+                match = AUDIO_LINE.match(line)
+                if not match:
+                    continue
+                timestamp, label, value = match.groups()
+                if label == "Driver Type":
+                    snapshot = {}
+                key = AUDIO_FIELDS.get(label)
+                if key is None:
+                    continue
+                if key.endswith(("_hz", "_samples")):
+                    numeric = re.fullmatch(r"([0-9]+)(?:\s+(?:Samples|Hz))?", value, re.IGNORECASE)
+                    if not numeric:
+                        continue
+                    value = int(numeric[1])
+                snapshot[key] = value
+                snapshot["timestamp"] = timestamp
+        if not snapshot:
+            return {"status": "unavailable", "log_path": str(path), "reason": "No audio settings in this Log.txt"}
+        complete = {"driver_type", "sample_rate_hz", "output_buffer_samples"} <= snapshot.keys()
+        return {"status": "ok" if complete else "partial", "log_path": str(path), **snapshot}
+    except OSError as exc:
+        return {"status": "unavailable", "log_path": str(path) if path else None, "reason": str(exc)}
+
+
+def live_call(method, arguments):
+    try:
+        port = int(os.environ.get("ABLETON_MCP_PORT", "3360"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("ABLETON_MCP_PORT must be an integer between 1 and 65535") from exc
+    request_id = next(IDS)
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot connect to Ableton_MCP at 127.0.0.1:{port}. "
+                           "Enable it in Live Settings > Link, Tempo & MIDI under Control Surface, "
+                           "then check Live's Log.txt and the port if it still fails.") from exc
+    with sock:
+        try:
+            write_frame(sock, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": arguments}, 2.0)
+            reply = read_frame(sock, 10.0)
+        except (OSError, EOFError) as exc:
+            raise RuntimeError("Lost connection to Ableton_MCP after connecting; a write may have happened. "
+                               "Check Live before retrying.") from exc
+    if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != request_id:
+        raise RuntimeError("Invalid Ableton_MCP JSON-RPC response")
+    if "error" in reply:
+        raise RuntimeError(reply["error"]["message"])
+    result = reply["result"]
+    if method == "telemetry":
+        result["audio"] = audio_telemetry()
+    elif method == "batch":
+        audio = None
+        for op in result["results"]:
+            if op["method"] in ("telemetry", "ping") and "result" in op:
+                if audio is None:
+                    audio = audio_telemetry()
+                op["result"]["audio"] = audio
+    return result
+
+
+def sample_meter_window(seconds=1.0, track_indices=None, include_returns=True, include_master=True,
+                        set_generation=None, *, poll=None):
+    if type(seconds) not in (int, float) or not 0.1 <= seconds <= 5.0:
+        raise ValueError("seconds must be between 0.1 and 5.0")
+    params = {"include_returns": include_returns, "include_master": include_master}
+    if track_indices is not None:
+        params["track_indices"] = track_indices
+    if set_generation is not None:
+        params["set_generation"] = set_generation
+    reader = poll or (lambda p: live_call("read_meters", p))
+    start = time.monotonic()
+    deadline = start + float(seconds)
+    acc = {}
+    samples_taken = 0
+    is_playing = False
+    last_gen = None
+    while True:
+        snap = reader(params)
+        samples_taken += 1
+        is_playing = bool(snap.get("is_playing"))
+        last_gen = snap.get("set_generation")
+        for m in snap.get("meters", []):
+            key = (m["track_type"], m["track_index"])
+            entry = acc.get(key)
+            if entry is None:
+                entry = {
+                    "track_type": m["track_type"], "track_index": m["track_index"],
+                    "name": m["name"], "mute": m["mute"],
+                    "peak_left": 0.0, "peak_right": 0.0, "peak_level": 0.0, "_sum_level": 0.0,
+                }
+                acc[key] = entry
+            entry["peak_left"] = max(entry["peak_left"], float(m["left"]))
+            entry["peak_right"] = max(entry["peak_right"], float(m["right"]))
+            entry["peak_level"] = max(entry["peak_level"], float(m["level"]))
+            entry["_sum_level"] += float(m["level"])
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.06, max(0.0, deadline - time.monotonic())))
+    tracks = []
+    for entry in acc.values():
+        avg_level = entry.pop("_sum_level") / max(1, samples_taken)
+        entry["avg_level"] = round(avg_level, 5)
+        entry["peak_left"] = round(entry["peak_left"], 5)
+        entry["peak_right"] = round(entry["peak_right"], 5)
+        entry["peak_level"] = round(entry["peak_level"], 5)
+        entry["silent"] = entry["peak_level"] < 1e-4
+        tracks.append(entry)
+    return {
+        "duration_seconds": round(time.monotonic() - start, 3),
+        "samples": samples_taken,
+        "is_playing": is_playing,
+        "set_generation": last_gen,
+        "meters": tracks,
+    }
+
+
+def rpc(request):
+    if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
+            or not isinstance(request.get("method"), str)
+            or ("id" in request and type(request["id"]) not in (str, int, type(None)))):
+        return rpc_error(None, -32600, "Invalid JSON-RPC request")
+    if "id" not in request:
+        return None  # Includes notifications/initialized.
+    request_id, method = request["id"], request["method"]
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return rpc_error(request_id, -32602, "params must be an object")
+    if method == "initialize":
+        result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}},
+                  "serverInfo": SERVER_INFO,
+                  "instructions": "Start with read_set. All indices are zero-based; pass set_generation to guard against Set changes."}
+    elif method == "ping":
+        result = {}  # MCP heartbeat, independent of Live.
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        name, arguments = params.get("name"), params.get("arguments", {})
+        if not isinstance(name, str) or name not in TOOL_NAMES or not isinstance(arguments, dict):
+            return rpc_error(request_id, -32602, "tools/call needs a known tool name and an arguments object")
+        try:
+            if name == "doctor":
+                if arguments:
+                    raise ValueError("doctor does not take arguments")
+                payload = run_doctor()
+            elif name == "open_set":
+                if arguments.keys() != {"path"} or not isinstance(arguments["path"], str):
+                    raise ValueError("open_set requires only a string path")
+                payload = open_set(arguments["path"])
+            elif name == "create_set":
+                if arguments.keys() - {"path", "template_path", "open_in_live"} or "path" not in arguments:
+                    raise ValueError("create_set requires path and optional template_path, open_in_live")
+                payload = create_set(**arguments)
+            elif name == "app_status":
+                if arguments:
+                    raise ValueError("app_status does not take arguments")
+                payload = app_status()
+            elif name == "list_dialogs":
+                if arguments:
+                    raise ValueError("list_dialogs does not take arguments")
+                payload = list_dialogs()
+            elif name == "save_set":
+                if arguments.keys() - {"expected_set", "als_path", "wait_ms", "set_generation", "force"}:
+                    raise ValueError("Unsupported save_set argument")
+                payload = save_set(**arguments, read_generation=lambda: live_call("read_set", {})["set_generation"])
+                if not payload.get("ok"):
+                    result = {"isError": True, "content": [{"type": "text", "text": json.dumps(payload, allow_nan=False)}]}
+                    return rpc_result(request_id, result)
+            elif name == "capture_audio":
+                if arguments.keys() - CAPTURE_ARGS.keys():
+                    raise ValueError("Unsupported capture_audio argument")
+                payload = capture_audio(**arguments, read_tempo=lambda: live_call("read_set", {})["tempo"],
+                                        read_transport=lambda: live_call("read_set", {}))
+            elif name == "compare_audio":
+                if arguments.keys() - COMPARE_ARGS.keys() or not {"target_path", "reference_path"} <= arguments.keys():
+                    raise ValueError("compare_audio requires target_path and reference_path; optional: bpm, phrase_map, and offsets")
+                payload = compare_audio(**arguments)
+            elif name == "meter_window":
+                if arguments.keys() - {"seconds", "track_indices", "include_returns", "include_master", "set_generation"}:
+                    raise ValueError("Unsupported meter_window argument")
+                payload = sample_meter_window(**arguments)
+            else:
+                payload = live_call(name, arguments)
+            result = {"content": [{"type": "text", "text": json.dumps(payload, allow_nan=False)}]}
+        except Exception as exc:
+            result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+    else:
+        return rpc_error(request_id, -32601, f"Unknown method: {method}")
+    return rpc_result(request_id, result)
+
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            request = json.loads(line)
+        except (ValueError, RecursionError):
+            reply = rpc_error(None, -32700, "Invalid JSON")
+        else:
+            reply = rpc(request)
+        if reply is not None:
+            print(json.dumps(reply, separators=(",", ":")), flush=True)
+
+
+def print_summary(report):
+    running = report["live_running"]
+    print(f"Ableton Live: {'running' if running else 'not running' if running is False else 'unknown'}")
+    paths = report["paths"]
+    print(f"Remote Script source: {paths['script_source']}")
+    if not report["symlinks"]:
+        print("No Remote Scripts directories found; use --remote-scripts to specify one.")
+    for link in report["symlinks"]:
+        detail = link.get("target") or link.get("error")
+        suffix = f" ({detail})" if detail else ""
+        print(f"{link['path']}: {link['status'].replace('_', ' ')}{suffix}")
+    prefs = report["control_surface"]
+    print(f"Preferences.cfg: {paths['preferences_cfg'] or 'not found'}")
+    if prefs["status"] == "parsed":
+        for slot in prefs["slots"]:
+            print(f"  Slot {slot['slot']}: {slot['script_name']} (in: {slot['input_port']}, out: {slot['output_port']})")
+    else:
+        slot = f" (slot {prefs['slot']})" if "slot" in prefs else ""
+        print(f"  Control Surface: {prefs['status'].replace('_', ' ')}{slot}")
+        for field in ("error", "message", "next_step"):
+            if field in prefs:
+                print(f"  {prefs[field]}")
+        if prefs.get("backup"):
+            print(f"  Backup: {prefs['backup']}")
+    if "bridge" in report:
+        bridge = report["bridge"]
+        detail = "ping OK" if bridge["ok"] else bridge["error"]
+        print(f"Bridge {bridge['host']}:{bridge['port']}: {detail}")
+        print(f"Log.txt: {paths['log_txt'] or 'not found'}")
+        for line in report["log"]["lines"]:
+            print(f"  {line}")
+        if "error" in report["log"]:
+            print(f"  {report['log']['error']}")
+
+
+def cli(argv):
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run with no arguments to start the stdio MCP server.",
+    )
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"{SERVER_INFO['name']} {SERVER_INFO['version']}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="inspect installation and ping the Live bridge")
+    setup = commands.add_parser("setup", help="install the Remote Script and configure a Control Surface slot")
+    for command in (doctor, setup):
+        command.add_argument("--json", action="store_true", help="print the report as JSON")
+        command.add_argument("--preferences", dest="cfg_path", metavar="PATH", help="override Preferences.cfg")
+        command.add_argument("--log", dest="log_path", metavar="PATH", help="override Log.txt")
+        command.add_argument("--remote-scripts", dest="remote_scripts_dirs", metavar="DIR", action="append",
+                             help="override Remote Scripts directories (repeat to set more than one)")
+        command.add_argument("--wine-prefix", metavar="DIR", help="override the Wine prefix")
+    doctor.add_argument("--port", type=int, help="override the loopback bridge port")
+    setup.add_argument("--slot", type=int, choices=range(7), help="use this slot instead of the first free one")
+    setup.add_argument("--dry-run", action="store_true", help="show planned changes without writing files")
+    setup.add_argument("--apply-running", action="store_true", help="write even if Live might overwrite the change")
+    options = vars(parser.parse_args(argv))
+    command = options.pop("command")
+    output_json = options.pop("json")
+    try:
+        report = (run_doctor if command == "doctor" else run_setup)(**options)
+    except (OSError, ValueError) as exc:
+        if output_json:
+            print(json.dumps({"error": str(exc)}))
+        else:
+            print(f"{command}: {exc}", file=sys.stderr)
+        return 1
+    if output_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_summary(report)
+    if command == "setup":
+        if (report["control_surface"]["status"] in ("skipped", "error", "missing") or not report["symlinks"]
+                or any(link["status"] in ("conflict", "error") for link in report["symlinks"])):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(cli(sys.argv[1:]))
+    main()
