@@ -1545,7 +1545,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(response["id"], self.serial)
         return response
 
-    def call(self, name, tick=True, expect_error=False, **arguments):
+    def call(self, name, /, tick=True, expect_error=False, **arguments):
         result = self.rpc("tools/call", {"name": name, "arguments": arguments}, tick=tick)["result"]
         self.assertEqual(result.get("isError", False), expect_error)
         text = result["content"][0]["text"]
@@ -1589,11 +1589,12 @@ class EndToEndTests(unittest.TestCase):
             "read_arrangement", "clear_arrangement", "edit_song",
             "create_track", "rename_track", "read_meters", "meter_window", "open_set", "create_set",
             "find_tracks", "track_chain_summary", "snapshot_mixer", "color_scenes",
-            "setup_live", "open_live", "close_live", "inspect_settings", "diagnose_midi", "configure_options_txt", "audition_scene",
+            "setup_live", "open_live", "close_live", "inspect_settings", "diagnose_midi", "refresh_control_surfaces",
+            "configure_options_txt", "audition_scene",
             "capture_audio", "compare_audio", "analyze_audio", "mix_assert", "analyze_groove", "decompose_audio",
             "detect_masking", "reload", "app_status", "list_dialogs", "save_set",
         })
-        self.assertEqual(len(tools), 53)
+        self.assertEqual(len(tools), 54)
         self.assertTrue(next(t for t in tools if t["name"] == "doctor")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "app_status")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "list_dialogs")["annotations"]["readOnlyHint"])
@@ -1663,6 +1664,75 @@ class EndToEndTests(unittest.TestCase):
             self.assertNotIn("brightness", report)
         self.assertIn("must be an integer", self.call("diagnose_midi", tick=False, expect_error=True, set_push1_brightness=True))
         self.assertIn("Unsupported", self.call("diagnose_midi", tick=False, expect_error=True, log_path="other.log"))
+
+    def test_refresh_control_surfaces_schema_and_targeting(self):
+        method = "refresh_control_surfaces"
+        tool = next(t for t in self.rpc("tools/list")["result"]["tools"] if t["name"] == method)
+        schema = tool["inputSchema"]
+        props = schema["properties"]
+        self.assertEqual(set(props), {"name", "slot", "rehandshake", "set_generation"})
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema.get("required"))
+        self.assertEqual((props["name"]["type"], props["name"]["minLength"]), (["string", "null"], 1))
+        self.assertEqual((props["slot"]["type"], props["slot"]["minimum"], props["slot"]["maximum"]),
+                         (["integer", "null"], 0, 15))
+        self.assertEqual((props["rehandshake"]["type"], props["rehandshake"]["default"]), ("boolean", True))
+        self.assertFalse(tool["annotations"]["readOnlyHint"])
+
+        class PushController(NS):
+            pass
+
+        hooks = ["port_settings_changed", "refresh_state", "request_rebuild_midi_map"]
+        push = PushController(**{hook: Mock() for hook in hooks})
+        other = NS(refresh_state=Mock())
+        self.surface.refresh_state = Mock()
+        self.live.app.control_surfaces = [other, self.surface, *([None] * 13), push]
+        push_result = {"slot": 15, "class": "PushController", "actions": hooks}
+        other_result = {"slot": 0, "class": type(other).__name__, "actions": ["refresh_state"]}
+        self.assertEqual(self.call(method), {"count": 2, "surfaces": [other_result, push_result]})
+        for hook in hooks:
+            getattr(push, hook).assert_called_once_with()
+        other.refresh_state.assert_called_once_with()
+        self.surface.refresh_state.assert_not_called()
+
+        self.assertEqual(self.call(method, name="pUsH", slot=15, rehandshake=False),
+                         {"count": 1, "surfaces": [push_result | {"actions": hooks[1:]}]})
+        push.port_settings_changed.assert_called_once_with()
+        self.assertEqual(push.refresh_state.call_count, 2)
+        self.assertEqual(push.request_rebuild_midi_map.call_count, 2)
+        self.assertEqual(self.call(method, name=None, slot=0), {"count": 1, "surfaces": [other_result]})
+        self.assertEqual(self.call(method, name="push", slot=0), {"count": 0, "surfaces": []})
+
+    def test_refresh_control_surfaces_reports_hook_errors_and_continues_in_batch(self):
+        method = "refresh_control_surfaces"
+        first = NS(port_settings_changed=Mock(side_effect=RuntimeError("port unavailable")), refresh_state=Mock())
+        second = NS(refresh_state=Mock())
+        self.live.app.control_surfaces = [first, second]
+        result = self.call("batch", ops=[{"method": method, "params": {"slot": None}}, {"method": "read_set"}])
+        self.assertEqual(result["results"][0], {"method": method, "result": {"count": 2, "surfaces": [
+            {"slot": 0, "class": type(first).__name__, "actions": ["refresh_state"],
+             "errors": ["port_settings_changed: port unavailable"]},
+            {"slot": 1, "class": type(second).__name__, "actions": ["refresh_state"]},
+        ]}})
+        first.refresh_state.assert_called_once_with()
+        second.refresh_state.assert_called_once_with()
+        self.assertEqual(result["results"][1]["result"]["tempo"], 124.0)
+
+    def test_refresh_control_surfaces_rejects_bad_arguments_and_requires_bridge(self):
+        method = "refresh_control_surfaces"
+        surface = NS(port_settings_changed=Mock(), refresh_state=Mock())
+        self.live.app.control_surfaces = [surface]
+        for args, error in [({"name": ""}, "name must be a nonempty string"),
+                            ({"slot": True}, "Invalid slot"), ({"slot": 16}, "Invalid slot"),
+                            ({"rehandshake": "false"}, "rehandshake must be a boolean")]:
+            with self.subTest(args=args):
+                self.assertIn(error, self.call(method, expect_error=True, **args))
+        surface.port_settings_changed.assert_not_called()
+        surface.refresh_state.assert_not_called()
+
+        self.surface.disconnect()
+        self.assertIn("Enable it in Live Settings", self.call(method, tick=False, expect_error=True))
+        self.assertEqual(self.rpc("ping")["result"], {})
 
     def test_mcp_master_preset_and_guarded_device_deletion(self):
         tools = {t["name"]: t["inputSchema"] for t in self.rpc("tools/list")["result"]["tools"]}
@@ -1744,7 +1814,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(response["id"])
         self.assertEqual(response["error"]["code"], -32700)
         self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 53)
+        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 54)
         self.assertIn("Choose either", self.call("capture_audio", tick=False, expect_error=True, seconds=1, bars=1))
         self.assertIn("Unsupported capture_audio argument", self.call("capture_audio", tick=False,
                                                                       expect_error=True, cache_dir=self.directory))

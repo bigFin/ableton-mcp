@@ -17,6 +17,7 @@ OPERATIONS = (
     "cue_points",
     "edit_song", "create_track", "rename_track", "read_meters",
     "find_tracks", "track_chain_summary", "snapshot_mixer", "color_scenes",
+    "refresh_control_surfaces",
 )
 BROWSER_SCOPES = (
     "user_library", "packs", "sounds", "drums", "instruments", "audio_effects", "midi_effects", "plugins",
@@ -1319,6 +1320,51 @@ class Operations:
         finally:
             view.selected_track = previous
         return {"track_index": track_index, "name": item.name, "uri": item.uri}
+
+    def refresh_control_surfaces(self, name=None, slot=None, rehandshake=True):
+        """Re-trigger port_settings_changed / refresh_state on loaded Control Surfaces (e.g. Push 1 after power-cycle)."""
+        rehandshake = boolean(rehandshake, "rehandshake")
+        if name is not None:
+            name = text(name, "name")
+        if slot is not None:
+            slot = integer(slot, "slot", 0, 15)
+        surfaces = getattr(self.app, "control_surfaces", ()) or ()
+        results = []
+        for idx, cs in enumerate(surfaces):
+            if cs is None:
+                continue
+            cls_name = type(cs).__name__
+            if cls_name in ("AbletonMCP", "FabricAbleton"):
+                continue
+            if slot is not None and idx != slot:
+                continue
+            if name is not None and name.lower() not in cls_name.lower():
+                continue
+            actions = []
+            errors = []
+            if rehandshake and hasattr(cs, "port_settings_changed"):
+                try:
+                    cs.port_settings_changed()
+                    actions.append("port_settings_changed")
+                except Exception as exc:
+                    errors.append(f"port_settings_changed: {exc}")
+            if hasattr(cs, "refresh_state"):
+                try:
+                    cs.refresh_state()
+                    actions.append("refresh_state")
+                except Exception as exc:
+                    errors.append(f"refresh_state: {exc}")
+            if hasattr(cs, "request_rebuild_midi_map"):
+                try:
+                    cs.request_rebuild_midi_map()
+                    actions.append("request_rebuild_midi_map")
+                except Exception as exc:
+                    errors.append(f"request_rebuild_midi_map: {exc}")
+            entry = {"slot": idx, "class": cls_name, "actions": actions}
+            if errors:
+                entry["errors"] = errors
+            results.append(entry)
+        return {"surfaces": results, "count": len(results)}
 
     def batch(self, ops):
         ops = array(ops, "ops", 64)

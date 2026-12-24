@@ -188,6 +188,15 @@ TOOLS = [
          {"action": enum("save", "restore", "list", "delete"), "name": TEXT}, "action"),
     tool("color_scenes", "Batch-set color_index across multiple scenes in a single Live undo step.",
          {"scene_indices": arr(INDEX, 256, 1), "color_index": INDEX}, "scene_indices", "color_index"),
+    tool("refresh_control_surfaces",
+         "Refresh loaded Live Control Surfaces, for example after a controller power cycle. Skips the MCP bridge and "
+         "reports actions and errors per surface. Without filters, attempts all other loaded surfaces; "
+         "when both filters are set, both must match.",
+         {"name": TEXT | {"type": ["string", "null"], "description": "Case-insensitive class-name substring."},
+          "slot": INDEX | {"type": ["integer", "null"], "maximum": 15, "description": "Zero-based Control Surface slot."},
+          "rehandshake": BOOL | {"default": True, "description": "Set false to skip the port-settings hook while still "
+                                  "refreshing state and requesting a MIDI map rebuild where supported."}})
+    | {"annotations": {"readOnlyHint": False, "destructiveHint": False}},
 ]
 TOOLS.append(tool("batch", "Run ordered calls in one Live tick and one undo step. Errors are per-operation; the batch is not rolled back.",
                   {"ops": arr(obj({"method": enum(*(t["name"] for t in TOOLS), "ping"),

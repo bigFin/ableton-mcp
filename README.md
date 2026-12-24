@@ -102,7 +102,7 @@ Point your MCP client at `ableton-mcp` as a local stdio command (running with no
 
 Start a session by calling `read_set` to confirm the bridge is live and obtain the current `set_generation` token.
 
-## Tool Reference (52 tools)
+## Tool Reference (54 tools)
 
 All indices are zero-based. Session `clip_index` is the scene index (including empty slots). Where `track_type` is accepted, it defaults to `track` and also accepts `return` or `master` (index `0`). Pass `set_generation` from `read_set` to guard writes against switching Sets.
 
@@ -179,12 +179,15 @@ Capture and comparison artifacts are saved under `$XDG_CACHE_HOME/ableton-mcp/ca
 | `setup_live` | MCP equivalent of CLI `setup`: install or repair Remote Script links and enable a Control Surface slot. Supports `dry_run`; close Live before editing `Preferences.cfg`. |
 | `inspect_settings` | Read Control Surface slots, Remote Script links, `Options.txt` entries, and recent audio/plugin log lines without the bridge. |
 | `diagnose_midi` | Read the latest logged Control Surface slots and up to 50 script/handshake events from the latest Live launch. Warns about duplicate slots and suggests how to re-handshake. Lists ALSA MIDI ports on Linux when `aconnect` or `amidi` is installed. Optionally pass `set_push1_brightness` (0–127) to send a brightness setting via `aseqsend` to a single detected Push 1 Live Port. |
+| `refresh_control_surfaces` | With the bridge running, try to recover loaded Control Surfaces after a controller power cycle without restarting Live. Optionally filter by case-insensitive class-name substring (`name`) or zero-based `slot` (0–15); if both are supplied, both must match. |
 | `configure_options_txt` | Add, update, or remove Live options by key via `add` and `remove`. Writes are atomic and back up an existing file; `dry_run` previews changes. |
 | `create_set` | Create a new named `.als` Set from Live's `DefaultLiveSet.als` template (refusing to overwrite existing files) and optionally open it in Live. |
 | `open_set` | Launch an existing local `.als` file via the host launcher (non-blocking). |
 | `app_status` | Read Live's Wine Win32 window state: Set name, dirty `*` flag, modal dialogs, held modifiers, and whether saving is safe. |
 | `list_dialogs` | List visible modal dialogs or popups owned by Live's Wine process. |
 | `save_set` | Guarded, focus-free Save (`Ctrl+S`) via Wine Win32 (`flock`-serialized): refuses on dialogs, held modifiers, `Untitled` Sets, or Set/generation mismatch, and optionally verifies `.als` mtime advancement. |
+
+For example, call `refresh_control_surfaces` with `{"name":"Push"}` to target Push scripts. With neither filter, it tries every loaded surface except the MCP bridge. By default it runs the port-settings hook, refreshes state, and requests a MIDI map rebuild, where supported. Set `rehandshake: false` to skip only the port-settings hook. The result gives the number of matching surfaces (`count`), with the slot, class, actions that completed, and any errors for each match. A completed hook does not confirm that the controller reconnected.
 
 ## Platform Support
 
@@ -193,6 +196,7 @@ Capture and comparison artifacts are saved under `$XDG_CACHE_HOME/ableton-mcp/ca
 | Core LOM tools (`read_*`, `edit_*`, `batch`, `undo_redo`, `playback`, `library_search`, `load_preset`, `read_meters`, `meter_window`, `telemetry`, `reload`) | Yes | Yes | Yes | Pure Python stdlib over `127.0.0.1:3360`. |
 | `setup_live`, `doctor`, `inspect_settings`, `configure_options_txt`, `create_set` | Yes | Yes | Yes | Uses the platform's Live preferences or installation paths. |
 | `diagnose_midi` | Yes | Yes | Yes | Log diagnostics work on all three platforms. ALSA port listing and optional Push 1 brightness are Linux-only. |
+| `refresh_control_surfaces` | Yes | Yes | Yes | Requires the running bridge; available hooks depend on the loaded Control Surface scripts. |
 | `open_live`, `open_set`, `close_live` | Yes | Yes | Yes | Linux launch uses `ableton-live` on `PATH`; close needs a supported window manager command. Dirty/dialog checks and `save_first` use the Wine helper, not the native launchers. |
 | Offline audio analysis (`compare_audio`, `analyze_audio`, `mix_assert`, `analyze_groove`, `decompose_audio`, `detect_masking`) | Yes | Yes | Yes | Uses `ffmpeg` on `PATH`; no running Live instance required. |
 | `capture_audio`, `audition_scene` | Yes | — | — | Requires Linux PipeWire (`pw-dump`, `pw-record --sample-count`, `pw-link`) and `ffmpeg`. Never captures a desktop sink monitor unless `allow_system_mix: true`. |
