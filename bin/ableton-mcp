@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from lib.audio import audition_scene, capture_audio, compare_audio  # noqa: E402
 from lib.groove_and_decompose import analyze_groove, decompose_audio  # noqa: E402
 from lib.masking import detect_masking  # noqa: E402
+from lib.midi import diagnose_midi  # noqa: E402
 from lib.mix_analysis import analyze_audio, mix_assert  # noqa: E402
 from lib.setup import (  # noqa: E402
     close_live,
@@ -234,6 +235,10 @@ TOOLS.append({"name": "doctor", "description": "Read local Ableton setup and bri
               "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "inspect_settings", "description": "Read-only snapshot of local Live settings: Control Surface slots, Remote Script symlinks, Options.txt entries, and recent Log.txt audio/plugin lines.",
               "inputSchema": obj({}), "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "diagnose_midi", "description": "Read Live's logged MIDI slots, duplicate Control Surface warnings, and recent handshake events without the bridge. Lists ALSA MIDI ports on Linux and can optionally send a brightness setting to Push 1.",
+              "inputSchema": obj({"set_push1_brightness": PITCH | {"type": ["integer", "null"],
+                                  "description": "Linux only: send brightness 0–127 to the Push 1 Live Port. Omit or pass null for diagnostics only."}}),
+              "annotations": {"readOnlyHint": False, "destructiveHint": False}})
 TOOLS.append({"name": "configure_options_txt", "description": "Idempotently add, update, or remove flags in Live's Options.txt with atomic writes and timestamped backups.",
               "inputSchema": obj({"add": arr(TEXT, 64), "remove": arr(TEXT, 64), "dry_run": BOOL})})
 TOOLS.append({"name": "audition_scene", "description": "One-shot scene audition and self-critique: launches a Session scene, captures PipeWire audio for N bars, samples per-track meters, always stops playback afterward, and optionally compares against a reference track.",
@@ -447,6 +452,10 @@ def rpc(request):
                 if arguments:
                     raise ValueError("inspect_settings does not take arguments")
                 payload = inspect_settings()
+            elif name == "diagnose_midi":
+                if arguments.keys() - {"set_push1_brightness"}:
+                    raise ValueError("Unsupported diagnose_midi argument")
+                payload = diagnose_midi(**arguments)
             elif name == "configure_options_txt":
                 if arguments.keys() - {"add", "remove", "dry_run"}:
                     raise ValueError("Unsupported configure_options_txt argument")

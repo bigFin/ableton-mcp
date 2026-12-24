@@ -1589,11 +1589,11 @@ class EndToEndTests(unittest.TestCase):
             "read_arrangement", "clear_arrangement", "edit_song",
             "create_track", "rename_track", "read_meters", "meter_window", "open_set", "create_set",
             "find_tracks", "track_chain_summary", "snapshot_mixer", "color_scenes",
-            "setup_live", "open_live", "close_live", "inspect_settings", "configure_options_txt", "audition_scene",
+            "setup_live", "open_live", "close_live", "inspect_settings", "diagnose_midi", "configure_options_txt", "audition_scene",
             "capture_audio", "compare_audio", "analyze_audio", "mix_assert", "analyze_groove", "decompose_audio",
             "detect_masking", "reload", "app_status", "list_dialogs", "save_set",
         })
-        self.assertEqual(len(tools), 52)
+        self.assertEqual(len(tools), 53)
         self.assertTrue(next(t for t in tools if t["name"] == "doctor")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "app_status")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "list_dialogs")["annotations"]["readOnlyHint"])
@@ -1602,7 +1602,7 @@ class EndToEndTests(unittest.TestCase):
         batch_methods = next(t for t in tools if t["name"] == "batch")["inputSchema"]["properties"]["ops"]["items"]
         self.assertEqual(set(batch_methods["properties"]["method"]["enum"]),
                          {t["name"] for t in tools} - {"batch", "undo_redo", "doctor", "setup_live", "open_live", "close_live",
-                                                       "inspect_settings", "configure_options_txt", "audition_scene",
+                                                       "inspect_settings", "diagnose_midi", "configure_options_txt", "audition_scene",
                                                        "open_set", "create_set", "capture_audio",
                                                        "compare_audio", "analyze_audio", "mix_assert", "analyze_groove",
                                                        "decompose_audio", "detect_masking", "meter_window", "reload",
@@ -1644,6 +1644,25 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(self.surface.disconnected)
         self.assertIn("Enable it in Live Settings", self.call("read_set", tick=False, expect_error=True))
         self.assertEqual(self.rpc("ping")["result"], {})
+
+    def test_diagnose_midi_without_bridge(self):
+        self.surface.disconnect()
+        for command in ("aconnect", "amidi"):
+            stub = Path(self.directory) / command
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+        tool = next(t for t in self.rpc("tools/list")["result"]["tools"] if t["name"] == "diagnose_midi")
+        brightness = tool["inputSchema"]["properties"]["set_push1_brightness"]
+        self.assertEqual((brightness["type"], brightness["minimum"], brightness["maximum"]), (["integer", "null"], 0, 127))
+        self.assertFalse(tool["annotations"]["readOnlyHint"])
+        with self.log.open("a") as stream:
+            stream.write('  MidiRemoteScript 1 [Control Surface="Push" Input="Ableton Push" Output="Ableton Push"]\n')
+        for arguments in ({}, {"set_push1_brightness": None}):
+            report = self.call("diagnose_midi", tick=False, **arguments)
+            self.assertEqual(report["log"]["slots"][0]["script_name"], "Push")
+            self.assertNotIn("brightness", report)
+        self.assertIn("must be an integer", self.call("diagnose_midi", tick=False, expect_error=True, set_push1_brightness=True))
+        self.assertIn("Unsupported", self.call("diagnose_midi", tick=False, expect_error=True, log_path="other.log"))
 
     def test_mcp_master_preset_and_guarded_device_deletion(self):
         tools = {t["name"]: t["inputSchema"] for t in self.rpc("tools/list")["result"]["tools"]}
@@ -1725,7 +1744,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(response["id"])
         self.assertEqual(response["error"]["code"], -32700)
         self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 52)
+        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 53)
         self.assertIn("Choose either", self.call("capture_audio", tick=False, expect_error=True, seconds=1, bars=1))
         self.assertIn("Unsupported capture_audio argument", self.call("capture_audio", tick=False,
                                                                       expect_error=True, cache_dir=self.directory))
