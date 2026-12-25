@@ -84,10 +84,15 @@ CAPTURE_ARGS = {"seconds": NUM | {"minimum": 1, "maximum": 30},
                 "artifacts": arr(enum("wav", "spectrogram", "phrase_map"), 3), "allow_system_mix": BOOL,
                 "offset_s": NUM | {"description": "Time of the first phrase downbeat relative to the start of capture, in seconds (default 0)."},
                 "wait_for_downbeat": BOOL | {"default": False, "description": "If bpm is known and playback is running, wait up to 3 seconds for the next downbeat before starting capture. An explicit offset_s still controls phrase analysis."}}
-COMPARE_ARGS = {"target_path": TEXT, "reference_path": TEXT, "bpm": POSITIVE,
-                "phrase_map": BOOL | {"description": "Save one PNG with reference above candidate (default false)."},
-                "target_offset_s": NUM | {"description": "Candidate phrase downbeat time relative to file start in seconds (default 0)."},
-                "reference_offset_s": NUM | {"description": "Reference phrase downbeat time relative to file start in seconds (default 0)."}}
+COMPARE_ARGS = {
+    "target_path": TEXT | {"description": "Candidate audio file path to compare against reference_path (alias: candidate_path)."},
+    "candidate_path": TEXT | {"description": "Alias for target_path (candidate audio file to compare against reference_path)."},
+    "reference_path": TEXT | {"description": "Reference audio file path."},
+    "bpm": POSITIVE,
+    "phrase_map": BOOL | {"description": "Save one PNG with reference above candidate (default false)."},
+    "target_offset_s": NUM | {"description": "Candidate phrase downbeat time relative to file start in seconds (default 0)."},
+    "reference_offset_s": NUM | {"description": "Reference phrase downbeat time relative to file start in seconds (default 0)."},
+}
 
 
 def tool(name, description, props, *required, required_by_action=None, **schema_keywords):
@@ -210,8 +215,10 @@ TOOLS.append({"name": "meter_window", "description": "Sample per-track output me
                                   "track_indices": arr(INDEX, 128), "include_returns": BOOL,
                                   "include_master": BOOL, "set_generation": TEXT}),
               "annotations": {"readOnlyHint": True}})
-TOOLS.append({"name": "compare_audio", "description": "Compare a captured WAV against a WAV/MP3/FLAC reference: loudness-matched spectral deltas, crest/correlation deltas, and, with bpm, the original groove correlation and an offset-aware 4/4 Mid/Side phrase summary. Optionally save a stacked phrase map; the map has no beat grid without bpm.",
-              "inputSchema": obj(COMPARE_ARGS, "target_path", "reference_path"),
+TOOLS.append({"name": "compare_audio", "description": "A/B compare two local audio files (WAV/MP3/FLAC) as candidate minus reference: integrated LUFS, true peak, crest, stereo and low-end side width, raw and loudness-matched 6-band spectral deltas, duration delta, and plain-English summary verdicts. With bpm, add low-end groove correlation and an offset-aware 4/4 Mid/Side phrase summary. Optionally save a stacked phrase map; the map has no beat grid without bpm.",
+              "inputSchema": obj(COMPARE_ARGS, "reference_path") | {
+                  "oneOf": [{"required": ["target_path"]}, {"required": ["candidate_path"]}],
+              },
               "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "analyze_audio", "description": "Structured DAW-agnostic mastering and mix-check report on a WAV/MP3/FLAC: LUFS, LRA, true peak, crest, transient spikiness, <140 Hz sub correlation, mono drop, 6-band/mud/harshness tilt, and per-bar negative-space map.",
               "inputSchema": obj({"path": TEXT, "bpm": POSITIVE, "offset_s": NONNEGATIVE}, "path"),
@@ -529,8 +536,15 @@ def rpc(request):
                 payload = capture_audio(**arguments, read_tempo=lambda: live_call("read_set", {})["tempo"],
                                         read_transport=lambda: live_call("read_set", {}))
             elif name == "compare_audio":
-                if arguments.keys() - COMPARE_ARGS.keys() or not {"target_path", "reference_path"} <= arguments.keys():
-                    raise ValueError("compare_audio requires target_path and reference_path; optional: bpm, phrase_map, and offsets")
+                has_target = "target_path" in arguments
+                has_candidate = "candidate_path" in arguments
+                if (arguments.keys() - COMPARE_ARGS.keys()
+                        or "reference_path" not in arguments
+                        or has_target == has_candidate):
+                    raise ValueError(
+                        "compare_audio requires reference_path and either target_path or candidate_path; "
+                        "optional: bpm, phrase_map, and offsets"
+                    )
                 payload = compare_audio(**arguments)
             elif name == "analyze_audio":
                 if arguments.keys() - {"path", "bpm", "offset_s"} or "path" not in arguments:

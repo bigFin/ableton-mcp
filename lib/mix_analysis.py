@@ -56,7 +56,7 @@ def _filter_graph():
     return ';'.join(graph)
 
 
-def _decode(path, pcm):
+def _decode(path, pcm, *, run=None):
     try:
         source = Path(path).expanduser().absolute()
         if not source.is_file():
@@ -69,8 +69,9 @@ def _decode(path, pcm):
                '-protocol_whitelist', 'file', '-i', str(source), '-filter_complex_threads', '1',
                '-filter_complex', _filter_graph(), *maps, '-c:a', 'pcm_f32le', '-f', 'null', '-',
                '-map', '[out]', '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1']
+    runner = subprocess.run if run is None else run
     try:
-        result = subprocess.run(command, stdout=pcm, stderr=subprocess.PIPE, check=True, timeout=120)
+        result = runner(command, stdout=pcm, stderr=subprocess.PIPE, check=True, timeout=120)
     except FileNotFoundError as exc:
         raise RuntimeError('FFmpeg is required for mix analysis and was not found on PATH') from exc
     except subprocess.TimeoutExpired as exc:
@@ -162,11 +163,20 @@ def _pcm_stats(pcm, frames):
     stereo_energy = (dry.ll + dry.rr) / 2
     mid = max(0.0, (stereo_energy + dry.lr) / 2)
     side = max(0.0, (stereo_energy - dry.lr) / 2)
+    sub_floor = max(1e-8, stereo_energy / frames * 1e-5)
+    sub_energy = (sub.ll + sub.rr) / 2
+    if sub_energy <= sub_floor * frames:
+        sub_side_ratio_db = None
+    else:
+        sub_mid = max(0.0, (sub_energy + sub.lr) / 2)
+        sub_side = max(0.0, (sub_energy - sub.lr) / 2)
+        side_floor = max(sub_mid, sub_side) * 1e-6
+        sub_side_ratio_db = 10 * math.log10(max(side_floor, sub_side) / max(side_floor, sub_mid))
     return ({'sample_peak_dbfs': _level(peak), 'rms_dbfs': _level(stereo_energy / frames),
              'crest_db': _ratio_db(peak, stereo_energy / frames), 'transient_spikiness': spikiness},
             {'correlation': dry.correlation(frames),
-             'sub_correlation_140hz': sub.correlation(frames,
-                                                      floor=max(1e-8, stereo_energy / frames * 1e-5)),
+             'sub_correlation_140hz': sub.correlation(frames, floor=sub_floor),
+             'sub_side_ratio_db': sub_side_ratio_db,
              'mid_side_ratio_db': _ratio_db(mid, side), 'mono_drop_db': _ratio_db(stereo_energy, mid)},
             {'negative_space_ratio': silent / windows})
 
@@ -252,7 +262,7 @@ def _spectral_stats(log, rms):
             'spectral_tilt_db_per_oct': tilt}
 
 
-def analyze_audio(path, *, bpm=None, offset_s=0.0):
+def analyze_audio(path, *, bpm=None, offset_s=0.0, run=None):
     """Measure a local audio file at 48 kHz in stereo without clipping its peaks.
 
     With BPM, ``offset_s`` marks bar 1's downbeat (4/4). A positive offset
@@ -264,18 +274,19 @@ def analyze_audio(path, *, bpm=None, offset_s=0.0):
     ``transient_spikiness`` is the largest peak-to-RMS gap in dB within any
     non-silent 50 ms window. Mono drop is the RMS loss from averaging L/R;
     mid/side and mono ratios saturate at ±120 dB. Negligible sub levels
-    (below -80 dBFS or 50 dB below broadband RMS) do not define correlation.
-    Spectral bands are stereo RMS dBFS; mud and harshness are dB relative to
-    broadband RMS, and tilt fits octave-normalized levels of bands within
-    30 dB of the strongest. Unavailable measurements use None, including
-    LRA for clips under four seconds.
+    (below -80 dBFS or 50 dB below broadband RMS) do not define correlation
+    or sub side-to-mid width. Spectral bands are stereo RMS dBFS; mud and
+    harshness are dB relative to broadband RMS, and tilt fits
+    octave-normalized levels of bands within 30 dB of the strongest.
+    Unavailable measurements use None, including LRA for clips under four
+    seconds.
     """
     _validate_bpm(bpm)
     offset = _offset_frames(offset_s, 'offset_s')
     # Spool normalized samples to a temporary file rather than retaining a
     # second copy of a full-length master in memory. Cleanup also covers errors.
     with TemporaryFile() as pcm:
-        frames, log = _decode(path, pcm)
+        frames, log = _decode(path, pcm, run=run)
         loudness_levels, stereo, dynamics = _pcm_stats(pcm, frames)
         if bpm is not None:
             dynamics['bars'] = _bars(pcm, frames, bpm, offset)

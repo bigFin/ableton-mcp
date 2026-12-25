@@ -851,10 +851,126 @@ def _pearson(a, b):
     return round(max(-1.0, min(1.0, sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb))), 4)
 
 
-def compare_audio(target_path, reference_path, bpm=None, *, target_offset_s=0.0, reference_offset_s=0.0,
-                  phrase_map=False, run=subprocess.run, cache_dir=None):
-    if not isinstance(target_path, str) or not target_path.strip():
-        raise ValueError("target_path must be a non-empty string")
+_COMPARE_BAND_LABELS = {
+    "20-60": "Sub (20-60 Hz)",
+    "60-120": "Bass (60-120 Hz)",
+    "120-350": "Low-mid (120-350 Hz)",
+    "350-2000": "Mid (350-2000 Hz)",
+    "2000-6000": "Presence (2000-6000 Hz)",
+    "6000-20000": "Air (6000-20000 Hz)",
+}
+
+
+def _flatten_mix_metrics(report):
+    loudness = report["loudness"]
+    stereo = report["stereo"]
+    spectral = report["spectral"]
+    dynamics = report["dynamics"]
+    return {
+        "lufs_integrated": loudness["lufs_integrated"],
+        "lufs_short_term_max": loudness["lufs_short_term_max"],
+        "lra": loudness["lra"],
+        "true_peak_dbtp": loudness["true_peak_dbtp"],
+        "sample_peak_dbfs": loudness["sample_peak_dbfs"],
+        "rms_dbfs": loudness["rms_dbfs"],
+        "crest_factor_db": loudness["crest_db"],
+        "transient_spikiness": loudness["transient_spikiness"],
+        "stereo_correlation": stereo["correlation"],
+        "sub_stereo_correlation": stereo["sub_correlation_140hz"],
+        "low_end_side_db": stereo["sub_side_ratio_db"],
+        "mid_side_ratio_db": stereo["mid_side_ratio_db"],
+        "mono_drop_db": stereo["mono_drop_db"],
+        "bands_dbfs": spectral["bands_dbfs"],
+        "mud_200_400_db": spectral["mud_200_400_db"],
+        "harsh_2k5_5k_db": spectral["harsh_2k5_5k_db"],
+        "spectral_tilt_db_per_oct": spectral["spectral_tilt_db_per_oct"],
+        "negative_space_ratio": dynamics["negative_space_ratio"],
+    }
+
+
+def _compare_summary(target_m, ref_m, deltas):
+    verdicts = []
+    lufs_d = deltas["lufs_delta_db"]
+    if lufs_d is not None and abs(lufs_d) >= 0.5:
+        direction = "louder" if lufs_d > 0 else "quieter"
+        verdicts.append(
+            f"Candidate is {abs(lufs_d):.1f} dB {direction} than reference "
+            f"({target_m['lufs_integrated']:.1f} vs {ref_m['lufs_integrated']:.1f} LUFS)."
+        )
+
+    tp_d = deltas["true_peak_delta_db"]
+    if tp_d is not None and abs(tp_d) >= 0.5:
+        if tp_d > 0:
+            verdicts.append(
+                f"Candidate true peak is {abs(tp_d):.1f} dB hotter "
+                f"({target_m['true_peak_dbtp']:.1f} vs {ref_m['true_peak_dbtp']:.1f} dBTP)."
+            )
+        else:
+            verdicts.append(
+                f"Candidate has {abs(tp_d):.1f} dB more true-peak headroom "
+                f"({target_m['true_peak_dbtp']:.1f} vs {ref_m['true_peak_dbtp']:.1f} dBTP)."
+            )
+
+    crest_d = deltas["crest_delta_db"]
+    if crest_d is not None and abs(crest_d) >= 1.0:
+        character = "more dynamic / punchier" if crest_d > 0 else "more compressed / denser"
+        verdicts.append(f"Candidate is {character} (crest {crest_d:+.1f} dB).")
+
+    use_matched = lufs_d is not None
+    spectral_deltas = deltas["loudness_matched_bands_db"] if use_matched else deltas["raw_bands_db"]
+    all_band_levels = [
+        lvl for m in (target_m, ref_m) for lvl in m["bands_dbfs"].values() if lvl is not None
+    ]
+    band_floor = max(-60.0, max(all_band_levels, default=-60.0) - 40.0)
+    notable_bands = []
+    for band, val in spectral_deltas.items():
+        if val is None or abs(val) < 2.0:
+            continue
+        t_lvl, r_lvl = target_m["bands_dbfs"].get(band), ref_m["bands_dbfs"].get(band)
+        strongest_in_band = max((x for x in (t_lvl, r_lvl) if x is not None), default=-math.inf)
+        if strongest_in_band < band_floor:
+            continue
+        notable_bands.append((band, val))
+    notable_bands.sort(key=lambda item: abs(item[1]), reverse=True)
+    suffix = " (loudness-matched)" if use_matched else ""
+    for band, val in notable_bands[:3]:
+        label = _COMPARE_BAND_LABELS.get(band, f"{band} Hz")
+        tone_word = "heavier" if val > 0 else "lighter"
+        verdicts.append(f"{label} is {abs(val):.1f} dB {tone_word} than reference{suffix}.")
+
+    low_side_d = deltas["low_end_side_delta_db"]
+    t_low_side, r_low_side = target_m["low_end_side_db"], ref_m["low_end_side_db"]
+    if (low_side_d is not None and abs(low_side_d) >= 3.0
+            and max(t_low_side, r_low_side) > -30.0):
+        if low_side_d < 0:
+            verdicts.append(f"Candidate has tighter mono low-end (sub side {low_side_d:+.1f} dB).")
+        else:
+            verdicts.append(f"Candidate has wider stereo low-end (sub side {low_side_d:+.1f} dB).")
+
+    corr_d = deltas["stereo_correlation_delta"]
+    if corr_d is not None and abs(corr_d) >= 0.15:
+        width_word = "wider" if corr_d < 0 else "narrower / more mono"
+        verdicts.append(f"Candidate is {width_word} overall (stereo correlation {corr_d:+.2f}).")
+
+    dur_d = deltas["duration_delta_s"]
+    if dur_d is not None and abs(dur_d) >= 0.5:
+        length_word = "longer" if dur_d > 0 else "shorter"
+        verdicts.append(f"Candidate is {abs(dur_d):.2f} s {length_word} than reference.")
+
+    if not verdicts:
+        verdicts.append("Candidate closely matches reference across loudness, dynamics, stereo, and spectral balance.")
+    return verdicts
+
+
+def compare_audio(target_path=None, reference_path=None, bpm=None, *, candidate_path=None,
+                  target_offset_s=0.0, reference_offset_s=0.0, phrase_map=False,
+                  run=None, cache_dir=None):
+    """A/B compare a candidate audio file against a reference file (candidate - reference)."""
+    if target_path is not None and candidate_path is not None:
+        raise ValueError("Pass either target_path or candidate_path, not both")
+    candidate = candidate_path if candidate_path is not None else target_path
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise ValueError("target_path (or candidate_path) must be a non-empty string")
     if not isinstance(reference_path, str) or not reference_path.strip():
         raise ValueError("reference_path must be a non-empty string")
     _validate_bpm(bpm)
@@ -863,54 +979,87 @@ def compare_audio(target_path, reference_path, bpm=None, *, target_offset_s=0.0,
     if type(phrase_map) is not bool:
         raise ValueError("phrase_map must be a boolean")
 
-    with tempfile.TemporaryDirectory(prefix="compare-") as tmp:
-        tmp_dir = Path(tmp)
-        target_wav = _normalize_audio_to_wav(target_path, tmp_dir / "target.wav", run)
-        ref_wav = _normalize_audio_to_wav(reference_path, tmp_dir / "ref.wav", run)
-        target_dur, target_m = analyze(target_wav, run)
-        ref_dur, ref_m = analyze(ref_wav, run)
+    resolved_paths = {}
+    for label, raw_path in (("candidate", candidate), ("reference", reference_path)):
+        try:
+            resolved = Path(raw_path).expanduser().resolve()
+            if not resolved.is_file():
+                raise ValueError
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            raise ValueError(f"Not an existing {label} audio file: {raw_path!r}") from exc
+        resolved_paths[label] = resolved
 
-        t_lufs, r_lufs = target_m["lufs_integrated"], ref_m["lufs_integrated"]
-        lufs_delta = round(t_lufs - r_lufs, 3) if (t_lufs is not None and r_lufs is not None) else None
+    from .mix_analysis import analyze_audio
 
-        def diff(a, b):
-            return round(a - b, 3) if (a is not None and b is not None) else None
+    target_report = analyze_audio(resolved_paths["candidate"], run=run)
+    ref_report = analyze_audio(resolved_paths["reference"], run=run)
+    target_dur = target_report["duration_s"]
+    ref_dur = ref_report["duration_s"]
+    target_m = _flatten_mix_metrics(target_report)
+    ref_m = _flatten_mix_metrics(ref_report)
 
-        band_deltas = {}
-        matched_band_deltas = {}
-        for band in target_m["bands_dbfs"]:
-            raw_d = diff(target_m["bands_dbfs"][band], ref_m["bands_dbfs"][band])
-            band_deltas[band] = raw_d
-            matched_band_deltas[band] = (
-                round(raw_d - lufs_delta, 3) if (raw_d is not None and lufs_delta is not None) else None
-            )
+    def diff(a, b, digits=3):
+        return round(a - b, digits) if (a is not None and b is not None) else None
 
-        result = {
-            "target_path": str(Path(target_path).expanduser().resolve()),
-            "reference_path": str(Path(reference_path).expanduser().resolve()),
-            "target_duration_seconds": target_dur,
-            "reference_duration_seconds": ref_dur,
-            "target": target_m,
-            "reference": ref_m,
-            "deltas": {
-                "lufs_integrated": lufs_delta,
-                "crest_factor_db": diff(target_m["crest_factor_db"], ref_m["crest_factor_db"]),
-                "stereo_correlation": diff(target_m["stereo_correlation"], ref_m["stereo_correlation"]),
-                "sub_stereo_correlation": diff(target_m["sub_stereo_correlation"], ref_m["sub_stereo_correlation"]),
-                "raw_bands_db": band_deltas,
-                "loudness_matched_bands_db": matched_band_deltas,
-            },
-        }
-        if bpm is not None:
-            t_grid = _low_end_groove_grid(target_wav, bpm, run)
-            r_grid = _low_end_groove_grid(ref_wav, bpm, run)
-            result["groove"] = {
-                "bpm": bpm,
-                "target_grid_16th": t_grid,
-                "reference_grid_16th": r_grid,
-                "correlation": _pearson(t_grid, r_grid) if (t_grid and r_grid) else None,
-            }
-        if bpm is not None or phrase_map:
+    lufs_delta = diff(target_m["lufs_integrated"], ref_m["lufs_integrated"])
+    true_peak_delta = diff(target_m["true_peak_dbtp"], ref_m["true_peak_dbtp"])
+    crest_delta = diff(target_m["crest_factor_db"], ref_m["crest_factor_db"])
+    stereo_corr_delta = diff(target_m["stereo_correlation"], ref_m["stereo_correlation"])
+    sub_corr_delta = diff(target_m["sub_stereo_correlation"], ref_m["sub_stereo_correlation"])
+    low_end_side_delta = diff(target_m["low_end_side_db"], ref_m["low_end_side_db"])
+    duration_delta = diff(target_dur, ref_dur, digits=4)
+
+    band_deltas = {}
+    matched_band_deltas = {}
+    for band in target_m["bands_dbfs"]:
+        raw_d = diff(target_m["bands_dbfs"][band], ref_m["bands_dbfs"][band])
+        band_deltas[band] = raw_d
+        matched_band_deltas[band] = (
+            round(raw_d - lufs_delta, 3) if (raw_d is not None and lufs_delta is not None) else None
+        )
+
+    deltas = {
+        "lufs_integrated": lufs_delta,
+        "lufs_delta_db": lufs_delta,
+        "true_peak_delta_db": true_peak_delta,
+        "crest_factor_db": crest_delta,
+        "crest_delta_db": crest_delta,
+        "stereo_correlation": stereo_corr_delta,
+        "stereo_correlation_delta": stereo_corr_delta,
+        "sub_stereo_correlation": sub_corr_delta,
+        "low_end_side_delta_db": low_end_side_delta,
+        "duration_delta_s": duration_delta,
+        "raw_bands_db": band_deltas,
+        "loudness_matched_bands_db": matched_band_deltas,
+    }
+
+    result = {
+        "target_path": str(resolved_paths["candidate"]),
+        "candidate_path": str(resolved_paths["candidate"]),
+        "reference_path": str(resolved_paths["reference"]),
+        "target_duration_seconds": target_dur,
+        "reference_duration_seconds": ref_dur,
+        "target": target_m,
+        "reference": ref_m,
+        "deltas": deltas,
+        "summary": _compare_summary(target_m, ref_m, deltas),
+    }
+
+    if bpm is not None or phrase_map:
+        runner = subprocess.run if run is None else run
+        with tempfile.TemporaryDirectory(prefix="compare-") as tmp:
+            tmp_dir = Path(tmp)
+            target_wav = _normalize_audio_to_wav(resolved_paths["candidate"], tmp_dir / "target.wav", runner)
+            ref_wav = _normalize_audio_to_wav(resolved_paths["reference"], tmp_dir / "ref.wav", runner)
+            if bpm is not None:
+                t_grid = _low_end_groove_grid(target_wav, bpm, runner)
+                r_grid = _low_end_groove_grid(ref_wav, bpm, runner)
+                result["groove"] = {
+                    "bpm": bpm,
+                    "target_grid_16th": t_grid,
+                    "reference_grid_16th": r_grid,
+                    "correlation": _pearson(t_grid, r_grid) if (t_grid and r_grid) else None,
+                }
             panels = []
             summaries = {}
             for key, label, wav, seconds, offset in (
@@ -918,10 +1067,10 @@ def compare_audio(target_path, reference_path, bpm=None, *, target_offset_s=0.0,
                     ("target", "Candidate", target_wav, target_dur, target_offset)):
                 frames = round(seconds * RATE)
                 grid = _phrase_grid(frames, bpm, offset)
-                bass, width = _phrase_envelopes(wav, frames, run)
+                bass, width = _phrase_envelopes(wav, frames, runner)
                 panels.append((label, wav, frames, offset, bass, width))
                 if grid:
-                    summaries[key] = _phrase_summary(wav, frames, grid, bass, width, run)
+                    summaries[key] = _phrase_summary(wav, frames, grid, bass, width, runner)
             if summaries:
                 summaries["differences"] = _phrase_differences(summaries["target"], summaries["reference"])
                 result["phrase_summary"] = summaries
@@ -933,4 +1082,4 @@ def compare_audio(target_path, reference_path, bpm=None, *, target_offset_s=0.0,
                 with png.open("rb") as source, dest.open("xb") as output:
                     shutil.copyfileobj(source, output)
                 result["artifacts"] = {"phrase_map": str(dest)}
-        return result
+    return result
