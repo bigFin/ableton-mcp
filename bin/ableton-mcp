@@ -19,6 +19,7 @@ from lib.groove_and_decompose import analyze_groove, decompose_audio  # noqa: E4
 from lib.masking import detect_masking  # noqa: E402
 from lib.midi import diagnose_midi  # noqa: E402
 from lib.mix_analysis import analyze_audio, mix_assert  # noqa: E402
+from lib.music import MIDI_ANALYSIS_MAX_NOTES, MIDI_ANALYSIS_ROLES, analyze_midi_clip  # noqa: E402
 from lib.setup import (  # noqa: E402
     close_live,
     configure_options_txt,
@@ -92,6 +93,19 @@ COMPARE_ARGS = {
     "phrase_map": BOOL | {"description": "Save one PNG with reference above candidate (default false)."},
     "target_offset_s": NUM | {"description": "Candidate phrase downbeat time relative to file start in seconds (default 0)."},
     "reference_offset_s": NUM | {"description": "Reference phrase downbeat time relative to file start in seconds (default 0)."},
+}
+MIDI_ANALYSIS_ARGS = CLIP | {
+    "arrangement": BOOL | {"default": False, "description": "Use the track's Arrangement clips instead of Session scene indices."},
+    "set_generation": TEXT | {"description": "Optional Live-only guard from read_set."},
+    "notes": arr(obj({"pitch": PITCH, "start_time": NUM, "duration": POSITIVE,
+                      "velocity": NUM | {"minimum": 0, "maximum": 127, "default": 100},
+                      "mute": BOOL | {"default": False}}, "pitch", "start_time", "duration") |
+                 {"additionalProperties": True}, MIDI_ANALYSIS_MAX_NOTES) |
+    {"description": "Inline notes in beats relative to clip start. Extra note metadata is ignored."},
+    "length_beats": POSITIVE,
+    "root": TEXT | {"description": "Scale root such as C, F#, or Bb; supply with scale."},
+    "scale": TEXT | {"description": "Scale name such as major, minor, or dorian; supply with root."},
+    "role": enum(*MIDI_ANALYSIS_ROLES) | {"default": "auto"},
 }
 
 
@@ -222,6 +236,18 @@ TOOLS.append({"name": "compare_audio", "description": "A/B compare two local aud
               "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "analyze_audio", "description": "Structured DAW-agnostic mastering and mix-check report on a WAV/MP3/FLAC: LUFS, LRA, true peak, crest, transient spikiness, <140 Hz sub correlation, mono drop, 6-band/mud/harshness tilt, and per-bar negative-space map.",
               "inputSchema": obj({"path": TEXT, "bpm": POSITIVE, "offset_s": NONNEGATIVE}, "path"),
+              "annotations": {"readOnlyHint": True}})
+TOOLS.append({"name": "analyze_midi_clip",
+              "description": "Analyze an existing Live MIDI clip or inline notes without editing or playback. Reports scale fit, polyphony and dense chords, rests and timing, bass motion, kick placement, and velocity dynamics. If no scale is supplied, a Live clip can use the Set's enabled scale.",
+              "inputSchema": obj(MIDI_ANALYSIS_ARGS) | {
+                  "oneOf": [
+                      {"required": ["track_index", "clip_index"],
+                       "not": {"anyOf": [{"required": [key]} for key in ("notes", "length_beats")]}},
+                      {"required": ["notes", "length_beats"], "properties": {"arrangement": {"const": False}},
+                       "not": {"anyOf": [{"required": [key]} for key in ("track_index", "clip_index", "set_generation")]}},
+                  ],
+                  "dependentRequired": {"root": ["scale"], "scale": ["root"]},
+              },
               "annotations": {"readOnlyHint": True}})
 TOOLS.append({"name": "mix_assert", "description": "Run declarative audio unit tests on a WAV/MP3/FLAC against a target profile (club_master, warm_teaser, riddim_space, heavy_rave) with optional threshold overrides and concrete fix hints.",
               "inputSchema": obj({"path": TEXT, "profile": enum("club_master", "warm_teaser", "riddim_space", "heavy_rave"),
@@ -550,6 +576,16 @@ def rpc(request):
                 if arguments.keys() - {"path", "bpm", "offset_s"} or "path" not in arguments:
                     raise ValueError("analyze_audio requires path and optional bpm, offset_s")
                 payload = analyze_audio(**arguments)
+            elif name == "analyze_midi_clip":
+                if arguments.keys() - MIDI_ANALYSIS_ARGS.keys():
+                    raise ValueError("Unsupported analyze_midi_clip argument")
+                for key, value in arguments.items():
+                    if value is None:
+                        raise ValueError(f"{key} cannot be null; omit it if not needed")
+                payload = analyze_midi_clip(
+                    **arguments, read_clip_fn=lambda **params: live_call("read_clip", params),
+                    read_set_fn=lambda **params: live_call("read_set", params),
+                )
             elif name == "mix_assert":
                 if arguments.keys() - {"path", "profile", "bpm", "offset_s", "overrides"} or "path" not in arguments:
                     raise ValueError("mix_assert requires path and optional profile, bpm, offset_s, overrides")

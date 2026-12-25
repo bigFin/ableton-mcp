@@ -1537,9 +1537,10 @@ class EndToEndTests(unittest.TestCase):
         with context:
             self.proc.stdin.write(json.dumps(request).encode() + b"\n")
             self.proc.stdin.flush()
-            if tick:
+            for _ in range(tick):
                 self.assertTrue(arrived.wait(3), f"MCP call did not reach the TCP queue: {method}")
-                self.surface.update_display()  # Exactly one main-thread tick, even for batch.
+                arrived.clear()
+                self.surface.update_display()  # One main-thread tick per expected bridge request.
         self.assertTrue(select.select([self.proc.stdout], [], [], 3)[0], f"MCP did not answer {method}")
         response = json.loads(self.proc.stdout.readline())
         self.assertEqual(response["id"], self.serial)
@@ -1583,7 +1584,7 @@ class EndToEndTests(unittest.TestCase):
         self.proc.stdin.flush()
         tools = self.rpc("tools/list")["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {
-            "read_set", "read_track", "read_clip", "read_device", "edit_notes", "edit_envelopes", "edit_device",
+            "read_set", "read_track", "read_clip", "analyze_midi_clip", "read_device", "edit_notes", "edit_envelopes", "edit_device",
             "delete_device", "edit_mixer", "playback", "library_search", "load_preset", "batch", "undo_redo", "telemetry", "doctor",
             "edit_scene", "edit_clip", "arrange_clip", "arrange_scene", "build_scene", "cue_points",
             "read_arrangement", "clear_arrangement", "edit_song",
@@ -1594,7 +1595,7 @@ class EndToEndTests(unittest.TestCase):
             "capture_audio", "compare_audio", "analyze_audio", "mix_assert", "analyze_groove", "decompose_audio",
             "detect_masking", "reload", "app_status", "list_dialogs", "save_set",
         })
-        self.assertEqual(len(tools), 54)
+        self.assertEqual(len(tools), 55)
         self.assertTrue(next(t for t in tools if t["name"] == "doctor")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "app_status")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "list_dialogs")["annotations"]["readOnlyHint"])
@@ -1605,7 +1606,7 @@ class EndToEndTests(unittest.TestCase):
                          {t["name"] for t in tools} - {"batch", "undo_redo", "doctor", "setup_live", "open_live", "close_live",
                                                        "inspect_settings", "diagnose_midi", "configure_options_txt", "audition_scene",
                                                        "open_set", "create_set", "capture_audio",
-                                                       "compare_audio", "analyze_audio", "mix_assert", "analyze_groove",
+                                                       "compare_audio", "analyze_audio", "analyze_midi_clip", "mix_assert", "analyze_groove",
                                                        "decompose_audio", "detect_masking", "meter_window", "reload",
                                                        "app_status", "list_dialogs", "save_set"} | {"ping"})
         edit = self.call("edit_device", track_index=0, device_path=[0, 0, 0],
@@ -1814,7 +1815,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(response["id"])
         self.assertEqual(response["error"]["code"], -32700)
         self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 54)
+        self.assertEqual(len(self.rpc("tools/list")["result"]["tools"]), 55)
         self.assertIn("Choose either", self.call("capture_audio", tick=False, expect_error=True, seconds=1, bars=1))
         self.assertIn("Unsupported capture_audio argument", self.call("capture_audio", tick=False,
                                                                       expect_error=True, cache_dir=self.directory))
@@ -1823,6 +1824,74 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual((data["bridge"]["port"], data["bridge"]["ok"]), (self.port, False))
         self.assertEqual(len(data["control_surface"]["slots"]), 7)
         self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_analyze_midi_clip_stdio_offline_errors_and_recovery(self):
+        self.surface.disconnect()
+        self.assertEqual(self.rpc("initialize")["result"]["protocolVersion"], "2024-11-05")
+        tools = self.rpc("tools/list")["result"]["tools"]
+        tool = next(t for t in tools if t["name"] == "analyze_midi_clip")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        schema = tool["inputSchema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual([mode["required"] for mode in schema["oneOf"]],
+                         [["track_index", "clip_index"], ["notes", "length_beats"]])
+        self.assertEqual(schema["dependentRequired"], {"root": ["scale"], "scale": ["root"]})
+        self.assertEqual(schema["properties"]["notes"]["maxItems"], 8192)
+        self.assertEqual(schema["properties"]["notes"]["items"]["required"], ["pitch", "start_time", "duration"])
+        note = {"pitch": 61, "start_time": 0.5, "duration": 0.25, "note_id": 1}
+        inline = {"notes": [note], "length_beats": 4}
+        for args, message in (
+            (inline | {"extra": True}, "Unsupported analyze_midi_clip argument"),
+            (inline | {"track_index": 0, "clip_index": 0}, "Cannot mix"),
+            (inline | {"clip_index": None}, "clip_index cannot be null"),
+            (inline | {"notes": [note | {"pitch": False}]}, "pitch must be an integer"),
+            (inline | {"root": "C"}, "both root and scale"),
+            ({"track_index": 0, "clip_index": 0}, "Cannot connect to Ableton_MCP"),
+        ):
+            with self.subTest(args=args):
+                error = self.call("analyze_midi_clip", tick=False, expect_error=True, **args)
+                self.assertIn(message, error)
+        result = self.call("analyze_midi_clip", tick=False, **inline, root="C", scale="major")
+        self.assertEqual((result["source"], result["rest_ratio"], result["velocity_min"]), ("inline", 0.9375, 100))
+        self.assertEqual(result["out_of_scale_notes"], [{"pitch": 61, "time": 0.5}])
+        self.assertEqual(self.rpc("ping")["result"], {})
+
+    def test_analyze_midi_clip_stdio_with_mock_live(self):
+        clip = self.live.clip
+        clip.loop_start, clip.loop_end = 4, 8
+        specs = [(62, 4.0, 0.5, 91, False, 1.0, 0.0, 64), (61, 5.5, 0.5, 103, False, 1.0, 0.0, 64)]
+        clip.notes = [NS(note_id=i, **dict(zip(NOTE_FIELDS, spec))) for i, spec in enumerate(specs, 1)]
+        arrangement = FakeClip()
+        arrangement.name = "Arrangement phrase"
+        arrangement.notes = [clip.notes[0]]
+        audio = FakeClip()
+        audio.is_midi_clip, audio.is_audio_clip = False, True
+        self.live.track.arrangement_clips.extend([audio, arrangement])
+        generation = self.call("read_set")["set_generation"]
+        target = {"track_index": 0, "clip_index": 0}
+
+        for args, message in (
+            (target | {"set_generation": "stale"}, "Set has changed"),
+            (target | {"clip_index": 1}, "has no clip"),
+            (target | {"arrangement": True}, "not a MIDI clip"),
+        ):
+            with self.subTest(args=args):
+                self.assertIn(message, self.call("analyze_midi_clip", expect_error=True, **args))
+
+        session = self.call("analyze_midi_clip", tick=2, **target, set_generation=generation)
+        self.assertEqual((session["source"], session["root"], session["scale"], session["in_scale_ratio"]),
+                         ("live", "D", "dorian", 0.5))
+        self.assertEqual((session["clip_name"], session["arrangement"], session["rest_ratio"]), ("Verse", False, 0.75))
+        self.assertEqual(session["out_of_scale_notes"], [{"pitch": 61, "time": 1.5}])
+
+        arranged = self.call("analyze_midi_clip", track_index=0, clip_index=1, arrangement=True,
+                             root="C", scale="major", set_generation=generation)
+        self.assertEqual((arranged["clip_name"], arranged["arrangement"], arranged["in_scale_ratio"]),
+                         ("Arrangement phrase", True, 1.0))
+        self.assertEqual(arranged["active_note_count"], 1)
+        self.assertEqual(self.live.undo, [])
+        self.assertEqual(clip.edits, [])
+        self.assertFalse(self.live.song.is_playing)
 
     def test_reload_returns_generation_and_preserves_unknown_method_code(self):
         reloaded = self.call("reload")

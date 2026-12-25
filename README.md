@@ -102,7 +102,7 @@ Point your MCP client at `ableton-mcp` as a local stdio command (running with no
 
 Start a session by calling `read_set` to confirm the bridge is live and obtain the current `set_generation` token.
 
-## Tool Reference (54 tools)
+## Tool Reference (55 tools)
 
 All indices are zero-based. Session `clip_index` is the scene index (including empty slots). Where `track_type` is accepted, it defaults to `track` and also accepts `return` or `master` (index `0`). Pass `set_generation` from `read_set` to guard writes against switching Sets.
 
@@ -113,11 +113,23 @@ All indices are zero-based. Session `clip_index` is the scene index (including e
 | `read_set` | Tempo, meter, scale, playback state, scenes, track summaries, freeze flags, and `set_generation`. |
 | `read_track` | Mixer values, Session clip slots, nested rack chains/devices, and drum pads. |
 | `read_clip` | Session or Arrangement clip timing and MIDI notes; supports `region`, `include_notes: false`, and Session `envelope` checks. |
+| `analyze_midi_clip` | Read-only musical diagnostics for a Session or Arrangement MIDI clip or inline notes: scale fit, chord density, bass motion, kick placement, rests, offbeat repetition, and velocity. |
 | `read_device` | Raw and formatted (`str_for_value`) device parameters at a nested `device_path`. |
 | `read_arrangement` | Arrangement clips for one track or all tracks with Arrangement clips, plus transport and loop state. |
 | `find_tracks` | Filter regular tracks by case-insensitive name substring, kind (MIDI, audio, or group), or mute, solo, and arm state without reading clip slots. |
 | `track_chain_summary` | Compact overview of one track's devices, enabled states, and key parameters. |
 | `library_search` | Bounded search over a Live Browser scope (`user_library`, `packs`, `sounds`, `drums`, `instruments`, `audio_effects`, `midi_effects`, `plugins`) returning exact paths and URIs. |
+
+#### Analyze a MIDI clip
+
+Call `analyze_midi_clip` with **one** source:
+
+- **Live:** `{"track_index":0,"clip_index":1,"role":"bass"}` reads a Session slot. Set `arrangement: true` to use the clip index on that track in Arrangement instead. Include the current `set_generation` from `read_set` to reject stale indices. Audio clips and empty slots are errors.
+- **Inline:** `{"length_beats":4,"notes":[{"pitch":60,"start_time":0,"duration":0.5,"velocity":96}],"root":"C","scale":"major"}` works without Live. Use clip-relative quarter-note beats and an integer MIDI pitch (0–127). Duration and clip length must be positive. Velocity defaults to 100 (range 0–127), and `mute` defaults to `false`. Only these note fields affect the report. An empty `notes` list is valid. Inline analysis assumes 4/4; Live analysis uses the clip's time signature when available. Both modes accept up to 8,192 notes.
+
+Set `role` to `bass`, `chords`, `drums`, or `melody` to override the default `auto` inference. To check pitch against a scale, supply `root` and `scale` together (for example `F#` and `minor pentatonic`). With neither supplied, Live analysis uses the Set's enabled scale when recognized and available. Inline clips without an explicit scale, and clips analyzed as drums, have no scale-fit score.
+
+The report includes note counts, pitch range, `in_scale_ratio`, out-of-scale notes, `max_polyphony`, `dense_cluster_beats`, occupancy/rest ratios, offbeat runs, offbeat kick count, bass pitch-class count, velocity statistics, `warnings`, and a `summary`. Muted notes count toward the total but do not affect diagnostics. Live beat positions are relative to the loop start (or start marker for unlooped clips). The note statistics describe the clip's stored notes; occupancy only counts time within the clip length. Treat warnings as prompts to listen, not rules about what sounds good. This tool does not edit the Set, start playback, or run inside `batch`.
 
 ### Compose, Edit & Automate
 
@@ -198,6 +210,7 @@ For example, call `refresh_control_surfaces` with `{"name":"Push"}` to target Pu
 | `diagnose_midi` | Yes | Yes | Yes | Log diagnostics work on all three platforms. ALSA port listing and optional Push 1 brightness are Linux-only. |
 | `refresh_control_surfaces` | Yes | Yes | Yes | Requires the running bridge; available hooks depend on the loaded Control Surface scripts. |
 | `open_live`, `open_set`, `close_live` | Yes | Yes | Yes | Linux launch uses `ableton-live` on `PATH`; close needs a supported window manager command. Dirty/dialog checks and `save_first` use the Wine helper, not the native launchers. |
+| `analyze_midi_clip` | Yes | Yes | Yes | Pure Python stdlib. Inline notes work without Live; clip indices require the running bridge. |
 | Offline audio analysis (`compare_audio`, `analyze_audio`, `mix_assert`, `analyze_groove`, `decompose_audio`, `detect_masking`) | Yes | Yes | Yes | Uses `ffmpeg` on `PATH`; no running Live instance required. |
 | `capture_audio`, `audition_scene` | Yes | — | — | Requires Linux PipeWire (`pw-dump`, `pw-record --sample-count`, `pw-link`) and `ffmpeg`. Never captures a desktop sink monitor unless `allow_system_mix: true`. |
 | `app_status`, `list_dialogs`, `save_set` | Yes | — | — | Uses `bin/ableton-win32-ctl.exe` under `ableton-wine` (or `ABLETON_WINE`). |
