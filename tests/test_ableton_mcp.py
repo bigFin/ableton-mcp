@@ -2073,6 +2073,20 @@ class Win32Tests(unittest.TestCase):
         self.assertEqual(icon.read_bytes(), b"existing icon")
         runner.assert_not_called()
 
+    def test_find_default_template_prefers_user_library_over_builtin(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        builtin = root / "drive_c/ProgramData/Ableton/Live 12 Suite/Resources/Builtin/Templates/DefaultLiveSet.als"
+        builtin.parent.mkdir(parents=True)
+        builtin.write_bytes(b"builtin-12.1")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ABLETON_TEMPLATE_ALS", None)
+            with patch.object(setup.sys, "platform", "linux"):
+                self.assertEqual(setup.find_default_template(wine_prefix=root), builtin)
+                user_tpl = root / "drive_c/users/fin/Documents/Ableton/User Library/Templates/DefaultLiveSet.als"
+                user_tpl.parent.mkdir(parents=True)
+                user_tpl.write_bytes(b"user-12.4.17")
+                self.assertEqual(setup.find_default_template(wine_prefix=root), user_tpl)
+
     def test_compare_audio_loudness_matched_deltas_and_groove_grid(self):
         import math
         import wave

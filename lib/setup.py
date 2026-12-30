@@ -221,14 +221,22 @@ def find_default_template(wine_prefix=None):
     candidates = []
     if sys.platform == "linux":
         prefix = Path(wine_prefix or os.environ.get("WINEPREFIX") or Path.home() / ".wine-ableton").expanduser()
+        # Prefer the user's saved DefaultLiveSet.als (written by their installed
+        # Live version) before falling back to ProgramData's older built-in file,
+        # which can trigger an older-version Save modal on first Ctrl+S.
+        candidates.extend(sorted(prefix.glob(
+            "drive_c/users/*/Documents/Ableton/User Library/Templates/DefaultLiveSet.als"
+        ), reverse=True))
         candidates.extend(sorted(prefix.glob(
             "drive_c/ProgramData/Ableton/Live */Resources/Builtin/Templates/DefaultLiveSet.als"
         ), reverse=True))
     elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Music/Ableton/User Library/Templates/DefaultLiveSet.als")
         candidates.extend(sorted(Path("/Applications").glob(
             "Ableton Live *.app/Contents/App-Resources/Builtin/Templates/DefaultLiveSet.als"
         ), reverse=True))
     elif os.name == "nt":
+        candidates.append(Path.home() / "Documents/Ableton/User Library/Templates/DefaultLiveSet.als")
         program_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
         candidates.extend(sorted(program_data.glob(
             "Ableton/Live */Resources/Builtin/Templates/DefaultLiveSet.als"
